@@ -25,15 +25,12 @@ Singleton {
     readonly property list<string> extensions: [ // TODO: add videos
         "jpg", "jpeg", "png", "webp", "avif", "bmp", "svg"
     ]
-    property list<string> wallpapers: [] // List of absolute file paths (without file://)
     readonly property bool thumbnailGenerationRunning: thumbgenProc.running
     property real thumbnailGenerationProgress: 0
 
     signal changed()
     signal thumbnailGenerated(directory: string)
     signal thumbnailGeneratedFile(filePath: string)
-
-    function load () {} // For forcing initialization
 
     // Executions
     Process {
@@ -135,13 +132,6 @@ Singleton {
         showOnlyReadable: true
         sortField: FolderListModel.Time
         sortReversed: false
-        onCountChanged: {
-            root.wallpapers = []
-            for (let i = 0; i < folderModel.count; i++) {
-                const path = folderModel.get(i, "filePath") || FileUtils.trimFileProtocol(folderModel.get(i, "fileURL"))
-                if (path && path.length) root.wallpapers.push(path)
-            }
-        }
     }
 
     // Thumbnail generation
@@ -187,11 +177,4 @@ Singleton {
         }
     }
 
-    IpcHandler {
-        target: "wallpapers"
-
-        function apply(path: string): void {
-            root.apply(path);
-        }
-    }
 }

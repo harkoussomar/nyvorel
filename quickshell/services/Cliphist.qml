@@ -18,12 +18,26 @@ Singleton {
     property bool loaded: false
     property bool refreshFailed: false
     property bool refreshPending: false
+    property bool browsing: false
+    property var pendingPaste: null
     readonly property bool refreshing: readProc.running
     property list<string> entries: []
-    readonly property var preparedEntries: entries.map(a => ({
-            name: Fuzzy.prepare(root.entryText(a)),
-        entry: a
-    }))
+    // Construct the index only for a nonempty fuzzy query, then reuse it until
+    // history changes. Simply opening clipboard history needs no index.
+    property var fuzzyIndex: null
+    onEntriesChanged: fuzzyIndex = null
+
+    function preparedEntries() {
+        if (!fuzzyIndex) {
+            fuzzyIndex = entries.map(entry => ({
+                name: Fuzzy.prepare(root.entryText(entry)),
+                entry
+            }))
+        }
+        return fuzzyIndex
+    }
+
+    function load() {} // Register the clipboard watcher IPC without reading history.
 
     // SEARCH-CLIPBOARD-V2
     property int maxSearchResults: 200
@@ -144,8 +158,9 @@ Singleton {
                 .map(item => item.entry))
         }
 
-        const preparedCandidates = validType === "all" ? root.preparedEntries
-            : root.preparedEntries.filter(item => root.entryKind(item.entry).toLowerCase() === validType)
+        const prepared = root.preparedEntries()
+        const preparedCandidates = validType === "all" ? prepared
+            : prepared.filter(item => root.entryKind(item.entry).toLowerCase() === validType)
 
         return take(Fuzzy.go(
             search,
@@ -179,6 +194,23 @@ Singleton {
         readProc.running = true
     }
 
+    onBrowsingChanged: {
+        if (browsing) {
+            refresh()
+        } else {
+            entries = []
+            loaded = false
+            refreshFailed = false
+            refreshPending = false
+            delayedUpdateTimer.stop()
+        }
+    }
+
+    function historyChanged() {
+        if (browsing)
+            delayedUpdateTimer.restart()
+    }
+
     function copy(entry) {
         const id = root.entryId(entry)
         if (!/^\d+$/.test(id))
@@ -198,6 +230,11 @@ Singleton {
     }
 
     function superpaste(count, isImage = false) {
+        root.pendingPaste = { count, isImage }
+        root.refresh()
+    }
+
+    function pasteLatest(entries, count, isImage) {
         // Find entries
         const targetEntries = entries.filter(entry => {
             if (!isImage) return true;
@@ -218,7 +255,7 @@ Singleton {
             running = true
         }
         onExited: (exitCode, exitStatus) => {
-            root.refresh();
+            root.historyChanged()
         }
     }
 
@@ -230,7 +267,7 @@ Singleton {
         id: wipeProc
         command: [root.cliphistBinary, "wipe"]
         onExited: (exitCode, exitStatus) => {
-            root.refresh();
+            root.historyChanged()
         }
     }
 
@@ -241,7 +278,7 @@ Singleton {
     Connections {
         target: Quickshell
         function onClipboardTextChanged() {
-            delayedUpdateTimer.restart()
+            root.historyChanged()
         }
     }
 
@@ -268,17 +305,25 @@ Singleton {
         }
 
         onExited: (exitCode, exitStatus) => {
-            root.refreshFailed = exitCode !== 0
-            root.loaded = true
-            if (exitCode === 0) {
-                root.entries = readProc.buffer
-            } else {
+            if (root.browsing) {
+                root.refreshFailed = exitCode !== 0
+                root.loaded = true
+                if (exitCode === 0)
+                    root.entries = readProc.buffer
+            }
+            if (exitCode !== 0) {
                 console.error("[Cliphist] Failed to refresh with code", exitCode, "and status", exitStatus)
             }
             if (root.refreshPending) {
                 root.refreshPending = false
                 Qt.callLater(root.refresh)
+            } else if (root.pendingPaste) {
+                const request = root.pendingPaste
+                root.pendingPaste = null
+                if (exitCode === 0)
+                    root.pasteLatest(readProc.buffer, request.count, request.isImage)
             }
+            readProc.buffer = []
         }
     }
 
@@ -286,7 +331,7 @@ Singleton {
         target: "cliphistService"
 
         function update(): void {
-            root.refresh()
+            root.historyChanged()
         }
     }
 }

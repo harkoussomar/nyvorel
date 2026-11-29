@@ -50,15 +50,19 @@ ShellRoot {
         onPressed: GlobalStates.toggleExclusiveSurface("wallpaperPicker")
     }
 
+    IpcHandler {
+        target: "wallpapers"
+        function apply(path: string): void { Wallpapers.apply(path) }
+    }
+
     Component.onCompleted: {
         MaterialThemeLoader.reapplyTheme()
         Hyprsunset.load()
         KeyboardLayout.load()
         FirstRunExperience.load()
         ConflictKiller.load()
-        Cliphist.refresh()
-        Wallpapers.load()
         Updates.load()
+        Cliphist.load()
     }
 
 

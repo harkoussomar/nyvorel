@@ -17,7 +17,7 @@ RippleButton {
     id: root
 
 
-    property LauncherSearchResult entry
+    property var entry
     property string query
     required property color selectionFill
     required property color selectionBorder

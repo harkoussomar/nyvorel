@@ -18,6 +18,8 @@ Scope {
             if (GlobalStates.searchOpen) {
                 LauncherSearch.query = "";
                 panelLoader.active = true;
+            } else {
+                LauncherSearch.query = "";
             }
         }
     }

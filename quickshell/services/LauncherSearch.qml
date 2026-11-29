@@ -40,9 +40,8 @@ Singleton {
     }
 
     onModeChanged: {
-        if (mode === "clipboard")
-            Cliphist.refresh()
-        else if (mode === "emoji" && !Emojis.loaded)
+        Cliphist.browsing = mode === "clipboard"
+        if (mode === "emoji" && !Emojis.loaded)
             Emojis.load()
     }
 
@@ -164,7 +163,7 @@ Singleton {
 
     readonly property string emptyMessage: {
         if (mode === "clipboard") {
-            if (Cliphist.refreshing && !Cliphist.loaded)
+            if (!Cliphist.loaded)
                 return Translation.tr("Loading clipboard history…")
             if (Cliphist.refreshFailed)
                 return Translation.tr("Could not read clipboard history")
@@ -215,7 +214,19 @@ Singleton {
     }
 
     function createResult(role, values) {
-        return resultComp.createObject(null, Object.assign({ provider: role }, values))
+        // Result rows are data, not QObjects. Rebuilding a long clipboard or
+        // emoji search should not enqueue thousands of native object deletions.
+        const result = Object.assign({
+            provider: role, type: "", name: "", rawValue: "", id: "",
+            iconName: "", iconType: LauncherSearchResult.IconType.None,
+            fontType: LauncherSearchResult.FontType.Normal, verb: "",
+            blurImage: false, comment: "", genericName: "", keywords: [],
+            actions: [], runInTerminal: false, shown: true
+        }, values)
+        result.category = result.type
+        if (!result.key)
+            result.key = result.id ? "app:" + result.id : role + ":" + (result.rawValue || result.name)
+        return result
     }
 
     function clipboardResults(text) {
@@ -371,8 +382,4 @@ Singleton {
         }
     }
 
-    Component {
-        id: resultComp
-        LauncherSearchResult {}
-    }
 }

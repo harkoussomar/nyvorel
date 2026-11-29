@@ -52,8 +52,10 @@ RowLayout {
         Layout.preferredWidth: 386
         Layout.leftMargin: 1
         Layout.rightMargin: 1
-        entry: resultList.model[resultList.currentIndex] ?? searchResultComp.createObject()
+        entry: resultList.model[resultList.currentIndex] ?? emptyResult
     }
+
+    LauncherSearchResult { id: emptyResult }
 
     component ResultList: WListView {
         id: resultListView
@@ -111,8 +113,9 @@ RowLayout {
                             break;
                         }
                         const entry = allResults[i];
-                        const tweakedEntry = searchResultComp.createObject(null, Object.assign({}, entry));
-                        tweakedEntry.category = categorizedResults.length === 0 ? Translation.tr("Best match") : entry.type;
+                        const tweakedEntry = Object.assign({}, entry, {
+                            category: categorizedResults.length === 0 ? Translation.tr("Best match") : entry.type
+                        })
 
                         categorizedResults.push(tweakedEntry); // Section header
                         count++;
@@ -149,7 +152,7 @@ RowLayout {
     component ResultPreview: Rectangle {
         id: resultPreview
 
-        property LauncherSearchResult entry // LauncherSearchResult
+        property var entry
 
         Layout.fillHeight: true
         color: Looks.colors.bg1
@@ -205,7 +208,7 @@ RowLayout {
                     const pinned = isAppEntry ? (Config.options.dock.pinnedApps.includes(appId)) : false;
                     const startPinned = isAppEntry ? (Config.options.launcher.pinnedApps.includes(appId)) : false;
                     var result = [
-                        searchResultComp.createObject(null, {
+                        ({
                             name: resultPreview.entry.verb,
                             iconName: isAppEntry ? "open_in_new" : "keyboard_return",
                             iconType: LauncherSearchResult.IconType.Material,
@@ -214,7 +217,7 @@ RowLayout {
                             }
                         }),
                         ...(isAppEntry ? [
-                            searchResultComp.createObject(null, {
+                            ({
                                 name: startPinned ? Translation.tr("Unpin from Start") : Translation.tr("Pin to Start"),
                                 iconName: startPinned ? "keep_off" : "keep",
                                 iconType: LauncherSearchResult.IconType.Material,
@@ -224,7 +227,7 @@ RowLayout {
                             })
                         ] : []),
                         ...(isAppEntry ? [
-                            searchResultComp.createObject(null, {
+                            ({
                                 name: pinned ? Translation.tr("Unpin from taskbar") : Translation.tr("Pin to taskbar"),
                                 iconName: pinned ? "keep_off" : "keep",
                                 iconType: LauncherSearchResult.IconType.Material,
@@ -262,8 +265,4 @@ RowLayout {
         }
     }
 
-    Component {
-        id: searchResultComp
-        LauncherSearchResult {}
-    }
 }

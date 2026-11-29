@@ -5,6 +5,9 @@ StartLimitBurst=20
 
 [Service]
 Type=simple
+# Quickshell's jemalloc build otherwise keeps more unused pages after panels close.
+# Builds that do not use jemalloc ignore MALLOC_CONF.
+Environment=MALLOC_CONF=narenas:4,dirty_decay_ms:1500,muzzy_decay_ms:0
 ExecStart=/usr/bin/qs -c nyvorel
 Restart=always
 RestartSec=1
