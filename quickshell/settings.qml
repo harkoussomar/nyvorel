@@ -129,11 +129,27 @@ ApplicationWindow {
     ]
 
     property int currentPage: 0
+    property bool starterOpen: false
+    property bool starterLoaded: false
     property var settingsSectionSelections: ({})
     property var pendingAppearanceSearch: null
     readonly property var appearanceEditor: appearancePageLoader.item
     readonly property var currentPageItem:
-        root.currentPage === 0 ? root.appearanceEditor : pageLoader.item
+        root.starterOpen ? starterLoader.item
+            : root.currentPage === 0 ? root.appearanceEditor : pageLoader.item
+
+    function showStarter(): void {
+        headerSearchResults.close()
+        headerSearchInput.clear()
+        root.starterLoaded = true
+        root.starterOpen = true
+        Qt.callLater(() => starterLoader.item?.focusEntry())
+    }
+
+    function closeStarter(): void {
+        root.starterOpen = false
+        Qt.callLater(() => pageLoader.item?.focusStarterEntry?.())
+    }
 
     function openWallpaperPicker(): void {
         Quickshell.execDetached(["qs", "ipc", "-c", "nyvorel", "call", "wallpaperPicker", "open"])
@@ -656,6 +672,8 @@ ApplicationWindow {
     function switchToPage(index: int): void {
         if (index < 0 || index >= root.pages.length)
             return
+        if (root.starterOpen)
+            root.closeStarter()
         if (index === root.currentPage)
             return
 
@@ -694,7 +712,8 @@ ApplicationWindow {
 
         // Hyprland owns the outer window border, rounding and shadow.
         anchors.fill: parent
-        color: Appearance.colors.colLayer0Base
+        color: root.starterOpen ? CF.ColorUtils.applyAlpha(Appearance.colors.colLayer0Base, 1)
+            : Appearance.colors.colLayer0Base
         enabled: !root.closing
 
         MotionAnim {
@@ -856,7 +875,10 @@ ApplicationWindow {
                     event.key === Qt.Key_Escape
                     && event.modifiers === Qt.NoModifier
                 ) {
-                    root.requestClose()
+                    if (root.starterOpen)
+                        root.closeStarter()
+                    else
+                        root.requestClose()
                     event.accepted = true
                     return
                 }
@@ -1347,6 +1369,7 @@ ApplicationWindow {
                         ColumnLayout {
                             anchors.fill: parent
                             spacing: 4
+                            visible: !root.starterOpen
 
                             RowLayout {
                                 id: appearanceFeedback
@@ -1433,9 +1456,11 @@ ApplicationWindow {
                                 Connections {
                                     target: pageLoader.item?.currentSection !== undefined
                                         ? pageLoader.item : null
+                                    ignoreUnknownSignals: true
                                     function onCurrentSectionChanged() {
                                         root.settingsSectionSelections[root.currentPage] = target.currentSection
                                     }
+                                    function onStarterRequested() { root.showStarter() }
                                 }
 
                                 onLoaded: {
@@ -1456,6 +1481,19 @@ ApplicationWindow {
                                 }
 
 
+                            }
+                        }
+
+                        Loader {
+                            id: starterLoader
+                            anchors.fill: parent
+                            anchors.margins: root.contentPadding + 6
+                            active: root.starterLoaded
+                            visible: root.starterOpen
+                            sourceComponent: StarterApps {
+                                active: root.starterOpen
+                                embedded: true
+                                onBackRequested: root.closeStarter()
                             }
                         }
                     }

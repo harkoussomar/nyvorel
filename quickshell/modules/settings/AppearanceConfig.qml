@@ -4542,8 +4542,8 @@ component SectionTitle: ColumnLayout {
                     spacing: 18
 
                     SectionTitle {
-                        title: "App theming"
-                        subtitle: "Choose where the current appearance is synchronized. Enabling a target applies the current look to it immediately."
+                        title: "Sync app colors"
+                        subtitle: "Turning on a switch applies the current colors. Apps keep their own layout and controls."
                     }
 
                     TargetIntegrationSection {
@@ -4557,10 +4557,10 @@ component SectionTitle: ColumnLayout {
 
                     TargetIntegrationSection {
                         title: "Apps"
-                        subtitle: "Generated toolkit themes and app-specific accents."
+                        subtitle: "Colors for supported apps and launchers."
                         targetItems: [
-                            { "id": "gtk", "name": "GTK", "icon": "widgets", "desc": "GTK 3 and GTK 4 generated CSS" },
-                            { "id": "fuzzel", "name": "Fuzzel", "icon": "search", "desc": "Launcher color theme" },
+                            { "id": "gtk", "name": "GTK", "icon": "widgets", "desc": "Colors for GTK apps like Calculator" },
+                            { "id": "fuzzel", "name": "Fuzzel", "icon": "search", "desc": "Separate launcher and fallback menu colors" },
                             { "id": "terminal", "name": "Terminal", "icon": "terminal", "desc": "Live terminal color sequences" },
                             { "id": "editors", "name": "Code editors", "icon": "code", "desc": "VS Code, VSCodium, Cursor and related editor accents" }
                         ]
@@ -4570,7 +4570,7 @@ component SectionTitle: ColumnLayout {
                         title: "Compatibility"
                         subtitle: "Optional bridges that may depend on your desktop session."
                         targetItems: [
-                            { "id": "qt", "name": "Qt and KDE colors", "icon": "desktop_windows", "desc": "Apply the current palette to apps that use the KDE color scheme.", "compatibility": true }
+                            { "id": "qt", "name": "Qt and KDE colors", "icon": "desktop_windows", "desc": "Palette for apps like Dolphin and Okular", "compatibility": true }
                         ]
                     }
 

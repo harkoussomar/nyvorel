@@ -9,6 +9,10 @@ import qs.modules.common.widgets
 
 SettingsTabbedPage {
     id: root
+
+    signal starterRequested()
+
+    function focusStarterEntry(): void { starterEntry.forceActiveFocus() }
     sections: [
         { id: "overview", label: Translation.tr("Overview"), icon: "info" },
         { id: "runtime", label: Translation.tr("Runtime"), icon: "deployed_code" },
@@ -472,6 +476,12 @@ SettingsTabbedPage {
                 Layout.fillWidth: true
                 spacing: 7
 
+                ActionButton {
+                    id: starterEntry
+                    label: Translation.tr("Choose your apps")
+                    iconName: "apps"
+                    onClicked: root.starterRequested()
+                }
                 ActionButton {
                     label: Translation.tr("Documentation")
                     iconName: "auto_stories"

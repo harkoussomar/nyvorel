@@ -20,7 +20,11 @@ Singleton {
     property string currentLayout: ""
     property string currentVariant: ""
     property string activeKeymap: ""
-    property string lastError: ""
+    readonly property string lastError: selectionError || catalogueError || statusError
+    property string selectionError: ""
+    property string catalogueError: ""
+    property string statusError: ""
+    property int statusRevision: 0
     property string pendingCode: ""
     property string desiredCode: ""
     property string previousPreference: ""
@@ -71,8 +75,10 @@ Singleton {
     }
 
     function refresh(): void {
-        if (active && !statusProc.running)
+        if (active && !busy && !statusProc.running) {
+            statusProc.revision = statusRevision
             statusProc.exec([helperPath, "status"])
+        }
     }
 
     function scheduleApply(): void {
@@ -91,6 +97,7 @@ Singleton {
         }
         if (code === appliedPreference)
             return
+        statusRevision++
         pendingCode = code
         selectionSucceeded = false
         selectionProc.exec([helperPath, "set", code])
@@ -98,9 +105,10 @@ Singleton {
 
     function select(code: string): void {
         load()
-        if (busy || !catalogueReady)
+        if (busy || !catalogueReady || !Config.ready)
             return
-        lastError = ""
+        selectionError = ""
+        statusRevision++
         previousPreference = Config.options.language.keyboardLayout
         desiredCode = code
         selectionSettleTimer.restart()
@@ -123,6 +131,7 @@ Singleton {
         currentVariant = payload.variant ?? ""
         activeKeymap = payload.activeKeymap ?? ""
         statusReady = true
+        statusError = ""
     }
 
     Timer {
@@ -168,30 +177,32 @@ Singleton {
                         throw new Error(payload.error ?? "Could not read XKB layouts")
                     root.catalogue = payload.choices
                     root.catalogueReady = true
-                    root.lastError = ""
+                    root.catalogueError = ""
                 } catch (error) {
-                    root.lastError = String(error)
+                    root.catalogueError = String(error)
                 }
             }
         }
         onExited: (code, status) => {
-            if (code !== 0 && !root.lastError)
-                root.lastError = "Could not read installed keyboard layouts."
+            if (code !== 0 && !root.catalogueError)
+                root.catalogueError = "Could not read installed keyboard layouts."
         }
     }
 
     Process {
         id: statusProc
+        property int revision: 0
         stdout: StdioCollector {
             onStreamFinished: {
+                if (statusProc.revision !== root.statusRevision)
+                    return
                 try {
                     const payload = JSON.parse(text)
                     if (!payload.ok)
                         throw new Error(payload.error ?? "Could not read keyboard state")
                     root.acceptStatus(payload)
-                    root.lastError = ""
                 } catch (error) {
-                    root.lastError = String(error)
+                    root.statusError = String(error)
                 }
             }
         }
@@ -207,9 +218,9 @@ Singleton {
                         throw new Error(payload.error ?? "Could not change keyboard layout")
                     root.acceptStatus(payload)
                     root.selectionSucceeded = true
-                    root.lastError = ""
+                    root.selectionError = ""
                 } catch (error) {
-                    root.lastError = String(error)
+                    root.selectionError = String(error)
                 }
             }
         }
@@ -217,9 +228,9 @@ Singleton {
             if (code === 0 && root.selectionSucceeded) {
                 root.appliedPreference = root.pendingCode
                 Config.options.language.keyboardLayout = root.pendingCode
-                root.refresh()
-            } else if (!root.lastError) {
-                root.lastError = "Could not change keyboard layout."
+                Qt.callLater(() => root.refresh())
+            } else if (!root.selectionError) {
+                root.selectionError = "Could not change keyboard layout."
             }
             if (code !== 0 || !root.selectionSucceeded) {
                 root.desiredCode = ""
@@ -239,9 +250,9 @@ Singleton {
                         throw new Error(payload.error ?? "Could not restore Hyprland layout")
                     root.acceptStatus(payload)
                     root.restoreSucceeded = true
-                    root.lastError = ""
+                    root.selectionError = ""
                 } catch (error) {
-                    root.lastError = String(error)
+                    root.selectionError = String(error)
                 }
             }
         }
@@ -249,10 +260,10 @@ Singleton {
             const succeeded = code === 0 && root.restoreSucceeded
             if (succeeded) {
                 root.appliedPreference = "auto"
-                root.refresh()
+                Qt.callLater(() => root.refresh())
             } else {
-                if (!root.lastError)
-                    root.lastError = "Could not restore Hyprland layout."
+                if (!root.selectionError)
+                    root.selectionError = "Could not restore Hyprland layout."
                 root.desiredCode = ""
                 selectionSettleTimer.stop()
                 Config.options.language.keyboardLayout = root.previousPreference

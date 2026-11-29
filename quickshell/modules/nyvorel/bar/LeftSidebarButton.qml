@@ -79,7 +79,7 @@ RippleButton {
                 source: "file://" + Quickshell.shellPath(
                     Appearance.m3colors.darkmode
                         ? "assets/icons/nyvorel.svg"
-                        : "assets/icons/nyvorel-app.svg"
+                        : "assets/icons/nyvorel-dark.svg"
                 )
                 backer.sourceSize: Qt.size(88, 88)
                 backer.smooth: true

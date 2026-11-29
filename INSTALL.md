@@ -28,13 +28,20 @@ system upgrade and package selection:
 ./setup.sh --install --yes
 ```
 
-For Zed, Kate, Ark, btop and extra appearance tools, choose
-`--with-recommended`. For English OCR choose `--with-ocr-english`; for screen
-recording choose `--with-recording`. Review `./setup.sh --help` for GPU-specific
-Zed Vulkan selection, NetworkManager activation, local wheelhouse, and recovery
-options. The default uses official Arch repositories and does not invoke an
-AUR helper, enable a VPN, or expose remote services. Existing network
-management stays in place unless `--enable-networkmanager` is selected.
+The default leaves optional apps for **Nyvorel Starter** on first login.
+Calculator, Ark, and Okular are preselected if missing; nothing installs until
+you review and confirm. Starter can be skipped or reopened from
+**Settings → About → Choose your apps**. It uses the current local package lists
+for the download estimate, then opens an interactive Kitty window for
+`sudo pacman -Syu` and the final transaction review. The estimate can change
+after pacman refreshes the lists. Zed requires Vulkan.
+
+For provisioning before login, the command-line opt-ins
+`--with-recommended`, `--with-ocr-english`, and `--with-recording` remain available.
+See `./setup.sh --help` for Vulkan selection, NetworkManager activation, local
+wheelhouse, and recovery options. The default uses official Arch repositories
+and does not invoke an AUR helper, enable a VPN, or expose remote services.
+Existing networking is preserved unless `--enable-networkmanager` is selected.
 
 When BlueZ is installed, full setup defaults Bluetooth to off at startup.
 The Bluetooth toggle still powers it on when needed. An explicit

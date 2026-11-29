@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""List Starter apps, preview transactions, and launch the system package manager."""
+
+import argparse
+import configparser
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+
+PACMAN = "/usr/bin/pacman"
+KITTY = "/usr/bin/kitty"
+SUDO = "/usr/bin/sudo"
+OFFICIAL_REPOS = ("core", "extra")
+CATALOG = Path(__file__).with_name("starter-apps.json")
+
+
+def run_pacman(*args):
+    return subprocess.run(
+        [PACMAN, *args], text=True, capture_output=True, timeout=25,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+
+
+def read_catalog():
+    return {app["id"]: app for app in json.loads(CATALOG.read_text(encoding="utf-8"))}
+
+
+def checked_packages(catalog, app_ids):
+    if not app_ids or any(app_id not in catalog or catalog[app_id]["category"] == "base" for app_id in app_ids):
+        raise RuntimeError("Choose optional apps from the Starter catalog.")
+    wanted = list(dict.fromkeys(package for app_id in app_ids for package in catalog[app_id]["packages"]))
+    if any(not re.fullmatch(r"[a-z0-9][a-z0-9.+_-]*", package) for package in wanted):
+        raise RuntimeError("Starter’s app catalog contains an invalid package name.")
+    return wanted
+
+
+def package_state(wanted):
+    local = run_pacman("-Qq")
+    if local.returncode:
+        raise RuntimeError("Could not read installed packages. Try refreshing Starter.")
+    sync = run_pacman("-Sl", *OFFICIAL_REPOS)
+    available = {}
+    for line in sync.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[0] in OFFICIAL_REPOS and fields[1] in wanted:
+            available.setdefault(fields[1], fields[0])
+    return set(local.stdout.splitlines()), available, not sync.returncode
+
+
+def installed_icon(app):
+    desktop = app.get("desktop")
+    if not desktop:
+        return ""
+    entry = configparser.ConfigParser(interpolation=None, strict=False)
+    entry.read(Path("/usr/share/applications") / f"{desktop}.desktop", encoding="utf-8")
+    icon = entry.get("Desktop Entry", "Icon", fallback="")
+    if not icon:
+        return ""
+    if icon.startswith("/"):
+        path = Path(icon)
+        return path.as_uri() if path.is_file() else ""
+    if not re.fullmatch(r"[A-Za-z0-9_.+-]+", icon):
+        return ""
+    for size in ("scalable", "128x128", "64x64", "48x48"):
+        for suffix in ("svg", "png"):
+            path = Path("/usr/share/icons/hicolor") / size / "apps" / f"{icon}.{suffix}"
+            if path.is_file():
+                return path.as_uri()
+    return ""
+
+
+def cached_icon(app):
+    desktop = app.get("desktop")
+    if not desktop:
+        return ""
+    for base in (Path("/usr/share/swcatalog/icons"), Path("/var/cache/swcatalog/icons")):
+        for origin in ("archlinux-arch-extra", "archlinux-arch-core"):
+            for size in ("128x128", "64x64"):
+                for name in (f"{app['packages'][0]}_{desktop}", desktop):
+                    for suffix in ("png", "svg"):
+                        icon = base / origin / size / f"{name}.{suffix}"
+                        if icon.is_file():
+                            return icon.as_uri()
+    return ""
+
+
+def status(catalog):
+    wanted = {package for app in catalog.values() for package in app["packages"]}
+    installed, available, has_index = package_state(wanted)
+    rows = []
+    for app in catalog.values():
+        present = all(package in installed for package in app["packages"])
+        try:
+            icon = (installed_icon(app) if present else "") or cached_icon(app)
+        except (OSError, ValueError, configparser.Error):
+            icon = ""
+        rows.append({
+            **app,
+            "installed": present,
+            "available": all(package in installed or package in available for package in app["packages"]),
+            "iconSource": icon,
+        })
+    return {
+        "hasIndex": has_index,
+        "canInstall": all(os.access(path, os.X_OK) for path in (PACMAN, KITTY, SUDO)),
+        "apps": rows,
+    }
+
+
+def targets_for(catalog, app_ids):
+    wanted = checked_packages(catalog, app_ids)
+    installed, available, has_index = package_state(wanted)
+    if not has_index:
+        raise RuntimeError("The local Arch package lists are unavailable. Update Arch and refresh Starter.")
+    missing = [package for package in wanted if package not in installed]
+    if unknown := [package for package in missing if package not in available]:
+        raise RuntimeError("Not available in the official Arch repositories: " + ", ".join(unknown))
+    return [f"{available[package]}/{package}" for package in missing]
+
+
+def estimate(targets):
+    result = run_pacman("-Sup", "--needed", "--print-format", "%s", "--", *targets)
+    sizes = result.stdout.splitlines()
+    if result.returncode or not sizes or any(not size.isascii() or not size.isdecimal() for size in sizes):
+        return None
+    return sum(map(int, sizes))
+
+
+@contextmanager
+def transaction_lock():
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    with (runtime / "nyvorel-starter.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another Starter install window is already open.") from None
+        yield
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("status", "plan", "launch", "transaction"))
+    parser.add_argument("apps", nargs="*")
+    args = parser.parse_args()
+    display_json = args.action != "transaction"
+    try:
+        if os.geteuid() == 0:
+            raise RuntimeError("Open Starter as your desktop user, not as root.")
+        catalog = read_catalog()
+        if args.action == "status":
+            print(json.dumps(status(catalog)))
+            return 0
+        targets = targets_for(catalog, args.apps)
+        if args.action == "plan":
+            print(json.dumps({"targets": targets, "downloadBytes": estimate(targets) if targets else 0}))
+            return 0
+        if not targets:
+            raise RuntimeError("The selected apps are already installed. Refresh Starter to see them.")
+        if args.action == "launch":
+            if not all(shutil.which(path) for path in (KITTY, SUDO)):
+                raise RuntimeError("Starter needs Kitty and sudo to open an interactive transaction.")
+            with transaction_lock():
+                pass
+            with open(os.devnull, "wb") as output:
+                subprocess.Popen(
+                    [KITTY, "--title", "Nyvorel Starter · Install apps", "--hold", sys.executable,
+                     str(Path(__file__).resolve()), "transaction", *args.apps],
+                    stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True,
+                )
+            print(json.dumps({"opened": True}))
+            return 0
+        print("Nyvorel Starter uses a full Arch upgrade to avoid partial upgrades.\n"
+              "Review pacman's final list before confirming. No AUR helpers are used.\n", flush=True)
+        with transaction_lock():
+            code = subprocess.run(
+                [SUDO, PACMAN, "-Syu", "--needed", "--", *targets], check=False,
+            ).returncode
+        print("\nInstallation finished. Return to Starter to see your apps." if not code else
+              "\nInstallation did not complete. Review the message above, then return to Starter to retry.")
+        return code
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+        print(json.dumps({"error": str(error)}) if display_json else f"Error: {error}")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

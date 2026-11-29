@@ -11,6 +11,7 @@ Item {
     property bool openUpward: false
     property bool compact: false
     property bool showCompositorDefault: true
+    property bool showKeyboardIcon: true
     implicitHeight: compact ? 40 : 42
     Layout.fillWidth: true
 
@@ -22,19 +23,21 @@ Item {
         if (!root.compact || query.trim().length > 0)
             return available
 
-        const quick = [...new Set([KeyboardLayout.currentCode, "us", "gb", "it", "fr", "de", "es"].filter(Boolean))]
+        const quick = [...new Set([root.showCompositorDefault ? "auto" : "",
+            KeyboardLayout.currentCode, "us", "gb", "it", "fr", "de", "es"].filter(Boolean))]
         const featured = quick.map(code => available.find(choice => choice.value === code)).filter(Boolean)
         return featured.concat(available.filter(choice => !quick.includes(choice.value)))
     }
 
     function choose(code: string): void {
-        if (code !== KeyboardLayout.currentCode)
+        if (code !== Config.options.language.keyboardLayout
+            || (code !== "auto" && code !== KeyboardLayout.currentCode))
             KeyboardLayout.select(code)
         chooser.close()
     }
 
     function openPicker(): void {
-        if (!KeyboardLayout.catalogueReady || KeyboardLayout.busy)
+        if (!Config.ready || !KeyboardLayout.catalogueReady || KeyboardLayout.busy)
             return
         KeyboardLayout.refresh()
         searchField.text = ""
@@ -60,7 +63,7 @@ Item {
     RippleButton {
         anchors.fill: parent
         activeFocusOnTab: true
-        enabled: KeyboardLayout.catalogueReady && !KeyboardLayout.busy
+        enabled: Config.ready && KeyboardLayout.catalogueReady && !KeyboardLayout.busy
         Accessible.name: Translation.tr("Keyboard layout") + ": " + Translation.tr(KeyboardLayout.currentDisplay)
         buttonRadius: Appearance.radius.control
         buttonRadiusPressed: Appearance.radius.control
@@ -76,6 +79,7 @@ Item {
             spacing: 8
 
             MaterialSymbol {
+                visible: root.showKeyboardIcon
                 text: "keyboard"
                 iconSize: 18
                 color: Appearance.colors.colOnSecondaryContainer
@@ -196,6 +200,7 @@ Item {
                     Accessible.name: modelData.displayName
                     Accessible.selected: highlighted
                     onClicked: root.choose(modelData.value)
+                    Keys.onReturnPressed: root.choose(modelData.value)
 
                     background: Rectangle {
                         radius: Appearance.radius.control
@@ -204,6 +209,8 @@ Item {
                             : layoutChoice.hovered
                                 ? Appearance.colors.colLayer2Hover
                                 : "transparent"
+                        border.width: layoutChoice.activeFocus ? 2 : 0
+                        border.color: Appearance.colors.colPrimary
                     }
 
                     contentItem: RowLayout {

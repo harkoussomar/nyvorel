@@ -235,10 +235,13 @@ user files, creates an isolated color environment, and seeds a wallpaper and
 palette. It does not install from AUR or enable a VPN or remote service. The
 terminal must have a PTY, including when connecting over SSH (`ssh -t`).
 
-For optional Zed, Kate, Ark, btop and appearance utilities, add
-`--with-recommended`; `--with-ocr-english` adds Tesseract and English data.
-`--with-recording` adds recording tools. Review `./setup.sh --help` before
-selecting options, especially the GPU-specific Vulkan driver for Zed.
+Keep the default package list for the quickest path to the desktop. On first
+login, **Nyvorel Starter** offers a searchable list of optional apps, with
+Calculator, Ark, and Okular preselected when missing. Review the selection and
+download estimate before opening the installer, or skip and return from
+**Settings → About → Choose your apps**. The installer opens a separate Kitty
+window for the administrator prompt and pacman’s final confirmation.
+The command-line opt-ins in `./setup.sh --help` remain available for provisioning.
 
 On a fresh Arch installation, setup installs SDDM with a sign-in theme based on
 Nyvorel's lock screen, enables graphical login for the next boot, and preselects

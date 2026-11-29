@@ -12,6 +12,7 @@ import qs.services
 import qs.modules.common
 import qs.modules.common.widgets
 import qs.modules.common.functions
+import qs.modules.settings as SettingsComponents
 
 ApplicationWindow {
     id: root
@@ -28,8 +29,15 @@ ApplicationWindow {
         FileUtils.trimFileProtocol(Directories.scriptPath)
         + "/system/nyvorel-appearance-studio"
     readonly property bool motionEnabled: !Appearance.reducedMotion
-    property int currentStep: 0
-    property int nextStep: 0
+    readonly property bool openAppsDirectly: Quickshell.env("NYVOREL_STARTER_PAGE") === "apps"
+    readonly property var steps: [
+        { title: "Welcome", icon: "waving_hand" },
+        { title: "Make it yours", icon: "palette" },
+        { title: "Choose apps", icon: "apps" },
+        { title: "Ready", icon: "check_circle" }
+    ]
+    property int currentStep: openAppsDirectly ? 2 : 0
+    property int nextStep: currentStep
     property int stepDirection: 1
     property bool closing: false
     property bool allowImmediateClose: false
@@ -51,9 +59,8 @@ ApplicationWindow {
     property string notice: ""
     property bool noticeError: false
 
-    readonly property bool busy: previewProc.running || controlProc.running
-    readonly property string stepTitle: Translation.tr(
-        currentStep === 0 ? "Welcome" : currentStep === 1 ? "Make it yours" : "Ready")
+    readonly property bool keyboardBusy: currentStep === 0 && KeyboardLayout.busy
+    readonly property bool busy: previewProc.running || controlProc.running || keyboardBusy
 
     function fitToScreen() {
         if (!root.screen)
@@ -66,8 +73,12 @@ ApplicationWindow {
     }
 
     function setStep(index) {
-        if (index < 0 || index > 2 || index === currentStep || stepTransition.running)
+        if (index < 0 || index >= steps.length || index === currentStep || stepTransition.running)
             return
+        if (!motionEnabled) {
+            currentStep = index
+            return
+        }
         root.nextStep = index
         root.stepDirection = index > currentStep ? 1 : -1
         stepTransition.restart()
@@ -137,7 +148,8 @@ ApplicationWindow {
 
     function continueFlow() {
         if (currentStep === 0) {
-            setStep(1)
+            if (!keyboardBusy)
+                setStep(1)
             return
         }
         if (currentStep === 1) {
@@ -150,7 +162,18 @@ ApplicationWindow {
             setStep(2)
             return
         }
+        if (currentStep === 2) {
+            starterApps.primaryAction()
+            return
+        }
         requestClose()
+    }
+
+    function leaveApps() {
+        if (openAppsDirectly)
+            requestClose()
+        else
+            setStep(3)
     }
 
     function revertLook() {
@@ -192,6 +215,13 @@ ApplicationWindow {
         requestClose()
     }
 
+    onKeyboardBusyChanged: {
+        if (!keyboardBusy && pendingClose) {
+            pendingClose = false
+            Qt.callLater(() => root.requestClose())
+        }
+    }
+
     Component.onCompleted: {
         MaterialThemeLoader.reapplyTheme()
         root.fitToScreen()
@@ -207,7 +237,7 @@ ApplicationWindow {
 
     Process {
         id: statusProc
-        running: true
+        running: !root.openAppsDirectly
         command: ["/usr/bin/env", root.managerPath, "status"]
         property string resultText: ""
         stdout: StdioCollector {
@@ -390,7 +420,7 @@ ApplicationWindow {
             anchors.fill: parent
             radius: Appearance.radius.modal
             antialiasing: true
-            color: Appearance.colors.colLayer0Base
+            color: ColorUtils.applyAlpha(Appearance.colors.colLayer0Base, 1)
             border.width: 1
             border.color: Appearance.fluidMode
                 ? Appearance.colors.fluidBorderStrong
@@ -404,11 +434,13 @@ ApplicationWindow {
                     bottom: parent.bottom
                 }
                 width: root.width >= 830 ? 270 : 205
+                visible: !root.openAppsDirectly
                 color: Appearance.colors.colLayer1Base
             }
 
             Rectangle {
                 x: root.width >= 830 ? 269 : 204
+                visible: !root.openAppsDirectly
                 width: 1
                 height: parent.height
                 color: Appearance.colors.colLayer0Border
@@ -421,6 +453,7 @@ ApplicationWindow {
                 Item {
                     Layout.preferredWidth: root.width >= 830 ? 270 : 205
                     Layout.fillHeight: true
+                    visible: !root.openAppsDirectly
 
                     ColumnLayout {
                         anchors {
@@ -453,7 +486,7 @@ ApplicationWindow {
                                     font.letterSpacing: root.width >= 830 ? 2.4 : 1.7
                                 }
                                 Text {
-                                    text: "YOUR DESKTOP, YOUR WAY"
+                                text: Translation.tr("Your desktop, your way").toLocaleUpperCase()
                                     color: Appearance.colors.colSubtext
                                     font.family: Appearance.font.family.main
                                     font.pixelSize: root.width >= 830 ? 9 : 7
@@ -467,9 +500,7 @@ ApplicationWindow {
                         }
 
                         Text {
-                            text: root.height >= 600
-                                ? "A quieter place\nto begin."
-                                : "A quieter\nplace to begin."
+                            text: Translation.tr("A quieter place to begin.")
                             color: Appearance.colors.colOnLayer0
                             font.family: Appearance.font.family.title
                             font.pixelSize: root.width >= 830 ? 29
@@ -481,7 +512,7 @@ ApplicationWindow {
                         }
 
                         Text {
-                            text: "A few thoughtful choices, then the desktop is yours."
+                            text: Translation.tr("A few thoughtful choices, then the desktop is yours.")
                             color: Appearance.colors.colSubtext
                             font.family: Appearance.font.family.main
                             font.pixelSize: root.height >= 600 ? 13 : 12
@@ -496,11 +527,7 @@ ApplicationWindow {
                         }
 
                         Repeater {
-                            model: [
-                                { title: "Welcome", icon: "waving_hand" },
-                                { title: "Make it yours", icon: "palette" },
-                                { title: "Ready", icon: "check_circle" }
-                            ]
+                            model: root.openAppsDirectly ? [root.steps[2]] : root.steps
                             delegate: Item {
                                 required property var modelData
                                 required property int index
@@ -514,15 +541,23 @@ ApplicationWindow {
                                         Layout.preferredWidth: 27
                                         Layout.preferredHeight: 27
                                         radius: 14
-                                        color: index <= root.currentStep
+                                        color: root.openAppsDirectly || index <= root.currentStep
                                             ? Appearance.colors.colPrimary
                                             : Appearance.colors.colLayer2Base
                                         border.width: index > root.currentStep ? 1 : 0
                                         border.color: Appearance.colors.colLayer0Border
+                                        MaterialSymbol {
+                                            visible: root.openAppsDirectly
+                                            anchors.centerIn: parent
+                                            text: modelData.icon
+                                            iconSize: 16
+                                            color: Appearance.colors.colOnPrimary
+                                        }
                                         Text {
+                                            visible: !root.openAppsDirectly
                                             anchors.centerIn: parent
                                             text: String(index + 1)
-                                            color: index <= root.currentStep
+                                            color: root.openAppsDirectly || index <= root.currentStep
                                                 ? Appearance.colors.colOnPrimary
                                                 : Appearance.colors.colSubtext
                                             font.pixelSize: 12
@@ -535,14 +570,16 @@ ApplicationWindow {
                                         }
                                     }
                                     Text {
+                                        Layout.fillWidth: true
                                         text: Translation.tr(modelData.title)
-                                        color: index === root.currentStep
+                                        color: root.openAppsDirectly || index === root.currentStep
                                             ? Appearance.colors.colOnLayer0
                                             : Appearance.colors.colSubtext
                                         font.family: Appearance.font.family.main
                                         font.pixelSize: 13
-                                        font.weight: index === root.currentStep
+                                        font.weight: root.openAppsDirectly || index === root.currentStep
                                             ? Font.DemiBold : Font.Normal
+                                        elide: Text.ElideRight
                                     }
                                 }
                             }
@@ -560,7 +597,7 @@ ApplicationWindow {
                             Layout.topMargin: 16
                             Layout.fillWidth: true
                             visible: root.height >= 600
-                            text: "Everything can be changed later in Settings."
+                            text: Translation.tr("Everything can be changed later in Settings.")
                             color: Appearance.colors.colSubtext
                             font.family: Appearance.font.family.main
                             font.pixelSize: 11
@@ -586,8 +623,10 @@ ApplicationWindow {
                         RowLayout {
                             Layout.fillWidth: true
                             Text {
-                                text: "FIRST RUN  /  " + String(root.currentStep + 1).padStart(2, "0")
-                                    + " OF 03"
+                                text: root.openAppsDirectly ? "NYVOREL STARTER"
+                                    : Translation.tr("Step %1 of %2")
+                                        .arg(String(root.currentStep + 1).padStart(2, "0"))
+                                        .arg(String(root.steps.length).padStart(2, "0")).toLocaleUpperCase()
                                 color: Appearance.colors.colSubtext
                                 font.family: Appearance.font.family.main
                                 font.pixelSize: 10
@@ -596,7 +635,8 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                             }
                             WelcomeButton {
-                                label: Translation.tr("Skip setup")
+                                visible: root.currentStep !== 2 || root.openAppsDirectly
+                                label: Translation.tr(root.openAppsDirectly ? "Close" : "Skip setup")
                                 quiet: true
                                 compact: true
                                 onClicked: root.requestClose()
@@ -605,13 +645,14 @@ ApplicationWindow {
 
                         Rectangle {
                             Layout.topMargin: 19
+                            visible: !root.openAppsDirectly
                             Layout.fillWidth: true
                             Layout.preferredHeight: 2
                             radius: 1
                             color: Appearance.colors.colLayer2Base
                             Rectangle {
                                 height: parent.height
-                                width: parent.width * (root.currentStep + 1) / 3
+                                width: parent.width * (root.openAppsDirectly ? 1 : (root.currentStep + 1) / root.steps.length)
                                 radius: 1
                                 color: Appearance.colors.colPrimary
                                 Behavior on width {
@@ -669,10 +710,18 @@ ApplicationWindow {
 
                             Loader {
                                 anchors.fill: parent
+                                active: root.currentStep !== 2
                                 sourceComponent:
                                     root.currentStep === 0 ? welcomePage
                                     : root.currentStep === 1 ? personalizePage
                                     : readyPage
+                            }
+
+                            SettingsComponents.StarterApps {
+                                id: starterApps
+                                anchors.fill: parent
+                                active: root.currentStep === 2
+                                visible: active
                             }
                         }
 
@@ -684,21 +733,32 @@ ApplicationWindow {
                                 label: Translation.tr("Back")
                                 iconName: "arrow_back"
                                 quiet: true
-                                visible: root.currentStep > 0
+                                visible: root.currentStep > 0 && !root.openAppsDirectly
+                                compact: root.currentStep === 2
+                                enabled: root.currentStep !== 2 || !starterApps.busy
                                 onClicked: root.setStep(root.currentStep - 1)
                             }
                             Item { Layout.fillWidth: true }
                             WelcomeButton {
-                                label: Translation.tr(root.currentStep === 2 ? "Enter Nyvorel"
+                                visible: root.currentStep === 2 && !root.openAppsDirectly
+                                label: Translation.tr(starterApps.terminalOpened ? "Continue setup" : "Skip for now")
+                                compact: true
+                                quiet: true
+                                enabled: !starterApps.busy
+                                onClicked: root.leaveApps()
+                            }
+                            WelcomeButton {
+                                label: Translation.tr(root.currentStep === 3 ? "Enter Nyvorel"
+                                    : root.currentStep === 2 ? (starterApps.reviewing ? "Open installer" : "Review selection")
                                     : root.currentStep === 1
                                     ? (root.previewActive ? "Keep this look" : "Continue")
                                     : "Get started")
-                                iconName: root.currentStep === 2 ? "arrow_forward"
-                                    : "arrow_forward"
+                                iconName: root.currentStep === 2 && starterApps.reviewing ? "terminal" : "arrow_forward"
                                 primary: true
                                 enabled: !root.busy
                                     && !root.previewQueued
                                     && !previewDebounce.running
+                                    && (root.currentStep !== 2 || starterApps.actionable)
                                 onClicked: root.continueFlow()
                             }
                         }
@@ -836,23 +896,25 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 Layout.maximumWidth: 260
                                 buttonRadius: Appearance.radius.control
+                                outlined: true
+                                enabled: Config.ready
                                 openUpward: true
                                 showSelectionMark: true
                                 visiblePopupRows: 6
                                 Accessible.name: Translation.tr("Shell language")
                                 textRole: "displayName"
-                                model: Translation.allAvailableLanguages.map(lang => ({
+                                model: [{ displayName: Translation.tr("System language"), value: "auto" },
+                                    ...Translation.allAvailableLanguages.map(lang => ({
                                     displayName: Translation.displayLanguage(lang),
                                     value: lang
-                                }))
+                                }))]
                                 currentIndex: {
-                                    const effective = Translation.languageCode
-                                    const index = model.findIndex(item => item.value === effective)
-                                    return index >= 0 ? index : model.findIndex(item => item.value === "en_US")
+                                    const index = model.findIndex(item => item.value === Config.options.language.ui)
+                                    return Math.max(0, index)
                                 }
                                 onActivated: index => {
                                     const code = model[index]?.value
-                                    if (code && code !== Translation.languageCode)
+                                    if (code && code !== Config.options.language.ui)
                                         Config.options.language.ui = code
                                 }
                             }
@@ -880,14 +942,14 @@ ApplicationWindow {
                                 Layout.maximumWidth: 260
                                 openUpward: true
                                 compact: true
-                                showCompositorDefault: false
+                                showKeyboardIcon: false
                             }
                         }
 
                         Text {
                             Layout.fillWidth: true
                             visible: KeyboardLayout.lastError.length > 0
-                            text: KeyboardLayout.lastError
+                            text: Translation.tr(KeyboardLayout.lastError)
                             color: Appearance.m3colors.m3error
                             font.family: Appearance.font.family.main
                             font.pixelSize: 11
@@ -927,7 +989,7 @@ ApplicationWindow {
                     spacing: 0
 
                     Text {
-                        text: "Make it yours."
+                        text: Translation.tr("Make it yours")
                         color: Appearance.colors.colOnLayer0
                         font.family: Appearance.font.family.title
                         font.pixelSize: 32
@@ -935,7 +997,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                     }
                     Text {
-                        text: "Choose a shell style. The desktop changes while you preview it."
+                        text: Translation.tr("Choose a shell style. The desktop changes while you preview it.")
                         color: Appearance.colors.colSubtext
                         font.family: Appearance.font.family.main
                         font.pixelSize: 13
@@ -951,7 +1013,7 @@ ApplicationWindow {
                         WelcomeProfile {
                             Layout.fillWidth: true
                             profileName: "Default"
-                            description: "Clear surfaces and a calm, focused layout."
+                            description: Translation.tr("Clear surfaces and a calm, focused layout.")
                             fluid: false
                             selected: root.selectedProfile === "default"
                             enabled: root.statusLoaded
@@ -960,7 +1022,7 @@ ApplicationWindow {
                         WelcomeProfile {
                             Layout.fillWidth: true
                             profileName: "Fluid"
-                            description: "A lighter surface that lets the wallpaper breathe."
+                            description: Translation.tr("A lighter surface that lets the wallpaper breathe.")
                             fluid: true
                             selected: root.selectedProfile === "fluid"
                             enabled: root.statusLoaded
@@ -969,7 +1031,7 @@ ApplicationWindow {
                     }
 
                     Text {
-                        text: "Appearance"
+                        text: Translation.tr("Appearance")
                         color: Appearance.colors.colOnLayer0
                         font.family: Appearance.font.family.main
                         font.pixelSize: 14
@@ -982,7 +1044,7 @@ ApplicationWindow {
                         spacing: 10
                         WelcomeButton {
                             Layout.fillWidth: true
-                            label: "Light"
+                            label: Translation.tr("Light")
                             iconName: "light_mode"
                             selected: root.selectedMode === "light"
                             enabled: root.statusLoaded
@@ -990,7 +1052,7 @@ ApplicationWindow {
                         }
                         WelcomeButton {
                             Layout.fillWidth: true
-                            label: "Dark"
+                            label: Translation.tr("Dark")
                             iconName: "dark_mode"
                             selected: root.selectedMode === "dark"
                             enabled: root.statusLoaded
@@ -1001,7 +1063,7 @@ ApplicationWindow {
                     Text {
                         Layout.fillWidth: true
                         Layout.topMargin: 18
-                        text: "The default wallpaper stays in place. Change it later in Settings."
+                        text: Translation.tr("The default wallpaper stays in place. Change it later in Settings.")
                         color: Appearance.colors.colSubtext
                         font.family: Appearance.font.family.main
                         font.pixelSize: 12
@@ -1033,7 +1095,7 @@ ApplicationWindow {
                             }
                             Text {
                                 Layout.fillWidth: true
-                                text: root.notice
+                                text: Translation.tr(root.notice)
                                 color: root.noticeError
                                     ? Appearance.m3colors.m3onErrorContainer
                                     : Appearance.colors.colOnLayer1
@@ -1053,7 +1115,7 @@ ApplicationWindow {
 
                     WelcomeButton {
                         Layout.topMargin: 10
-                        label: "Revert preview"
+                        label: Translation.tr("Revert preview")
                         iconName: "undo"
                         quiet: true
                         visible: root.previewActive
@@ -1093,7 +1155,7 @@ ApplicationWindow {
                         color: Appearance.colors.colPrimary
                     }
                     Text {
-                        text: "You're home."
+                        text: Translation.tr("You're home.")
                         color: Appearance.colors.colOnLayer0
                         font.family: Appearance.font.family.title
                         font.pixelSize: 34
@@ -1101,7 +1163,7 @@ ApplicationWindow {
                         Layout.topMargin: 16
                     }
                     Text {
-                        text: "Your desktop is ready. These three shortcuts will take you anywhere."
+                        text: Translation.tr("Your desktop is ready. These three shortcuts will take you anywhere.")
                         color: Appearance.colors.colSubtext
                         font.family: Appearance.font.family.main
                         font.pixelSize: 14
@@ -1130,7 +1192,7 @@ ApplicationWindow {
                                 }
                                 Text {
                                     Layout.fillWidth: true
-                                    text: modelData.action
+                                    text: Translation.tr(modelData.action)
                                     color: Appearance.colors.colOnLayer0
                                     font.family: Appearance.font.family.main
                                     font.pixelSize: 13
@@ -1152,7 +1214,7 @@ ApplicationWindow {
                     }
                     Item { Layout.preferredHeight: 20 }
                     Text {
-                        text: "Reopen this guide any time with Super + Shift + Alt + /."
+                        text: Translation.tr("Find Starter again in Settings → About → Choose your apps.")
                         color: Appearance.colors.colSubtext
                         font.family: Appearance.font.family.main
                         font.pixelSize: 11
@@ -1387,7 +1449,7 @@ ApplicationWindow {
         z: -1
         Keys.onEscapePressed: root.requestClose()
         Keys.onLeftPressed: {
-            if (root.currentStep > 0)
+            if (root.currentStep > 0 && !root.openAppsDirectly)
                 root.setStep(root.currentStep - 1)
         }
         Keys.onRightPressed: {

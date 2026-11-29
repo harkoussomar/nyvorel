@@ -8,8 +8,10 @@ import qs.modules.common
 Singleton {
     id: root
 
-    property var translations: ({})
-    property var generatedTranslations: ({})
+    readonly property var translations: translationFileView.loadedCode === root.languageCode
+        ? translationFileView.translations : ({})
+    readonly property var generatedTranslations: generatedTranslationFileView.loadedCode === root.languageCode
+        ? generatedTranslationFileView.translations : ({})
     property var availableLanguages: ["en_US"]
     property var availableGeneratedLanguages: []
     property var allAvailableLanguages: {
@@ -17,7 +19,6 @@ Singleton {
         return Array.from(combined).sort();
     }
     property bool isScanning: scanLanguagesProcess.running
-    property bool isLoading: false
     property string translationKeepSuffix: "/*keep*/"
     property string translationsDir: Quickshell.shellPath("translations")
     property string generatedTranslationsDir: Directories.shellConfig + "/translations"
@@ -67,44 +68,25 @@ Singleton {
         }
     }
 
-    onLanguageCodeChanged: {
-        print("[Translation] Language changed to", root.languageCode);
-        translationFileView.languageCode = root.languageCode;
-        generatedTranslationFileView.languageCode = root.languageCode;
-        translationFileView.reread();
-        generatedTranslationFileView.reread();
-    }
-
     TranslationReader {
         id: translationFileView
         translationsDir: root.translationsDir
-        languageCode: root.languageCode
-        onContentLoaded: (data) => {
-            root.translations = data;
-            root.isLoading = false;
-        }
     }
 
     TranslationReader {
         id: generatedTranslationFileView
         translationsDir: root.generatedTranslationsDir
-        languageCode: root.languageCode
-        onContentLoaded: (data) => {
-            root.generatedTranslations = data;
-            root.isLoading = false;
-        }
+        printErrors: false
     }
 
     function tr(text) {
         // Special cases
         if (!text) return "";
         var key = text.toString();
-        if (root.isLoading || (!root?.translations?.hasOwnProperty(key) && !root?.generatedTranslations?.hasOwnProperty(key)))
-            return key;
-        
-        // Normal cases
-        var translation = root.translations[key] || root.generatedTranslations[key] || key;
-        // print(key, "-> [", root.translations[key], root.generatedTranslations[key], key, "] ->", translation);
+        const builtIn = root.translations[key];
+        const generated = root.generatedTranslations[key];
+        let translation = typeof builtIn === "string" && builtIn.length > 0 ? builtIn
+            : typeof generated === "string" && generated.length > 0 ? generated : key;
         if (translation.endsWith(root.translationKeepSuffix)) {
             translation = translation.substring(0, translation.length - root.translationKeepSuffix.length).trim();
         }
@@ -138,29 +120,26 @@ Singleton {
     component TranslationReader: FileView {
         id: translationReader
         required property string translationsDir
-        property string languageCode: root.languageCode
-        signal contentLoaded(var data)
-
-        function reread() { // Proper reload in case the file was incorrect before
-            translationReader.path = "";
-            translationReader.path = `${translationReader.translationsDir}/${translationReader.languageCode}.json`;
-            translationReader.reload();
-        }
-        path: ""
+        property string loadedCode: ""
+        property var translations: ({})
+        readonly property string requestedCode: root.languageCode
+        path: `${translationsDir}/${requestedCode}.json`
+        preload: true
 
         onLoaded: {
-            var textContent = "";
             try {
-                textContent = text();
-                var jsonData = JSON.parse(textContent);
-                translationReader.contentLoaded(jsonData);
+                const data = JSON.parse(text());
+                translationReader.translations = data && typeof data === "object" && !Array.isArray(data)
+                    ? data : ({});
             } catch (e) {
                 console.log("[Translation] Failed to load translations:", e);
-                translationReader.contentLoaded({});
+                translationReader.translations = ({});
             }
+            translationReader.loadedCode = requestedCode;
         }
         onLoadFailed: error => {
-            translationReader.contentLoaded({});
+            translationReader.translations = ({});
+            translationReader.loadedCode = requestedCode;
         }
     }
 }

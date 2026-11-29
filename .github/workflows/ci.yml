@@ -64,6 +64,9 @@ jobs:
       - name: Validate initial appearance recovery
         run: python3 scripts/ci/test-first-run-initialize.py
 
+      - name: Validate Starter catalog and package review
+        run: python3 scripts/ci/test-starter-apps.py
+
       - name: Validate packaging ownership contract
         run: bash scripts/ci/test-packaging-ownership-contract.sh
 

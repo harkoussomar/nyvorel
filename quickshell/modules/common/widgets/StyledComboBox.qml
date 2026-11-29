@@ -14,6 +14,7 @@ ComboBox {
     property real buttonRadius: height / 2
     property bool openUpward: false
     property bool showSelectionMark: false
+    property bool outlined: false
     property int visiblePopupRows: 0
     property color colBackground: Appearance.colors.colSecondaryContainer
     property color colBackgroundHover: Appearance.colors.colSecondaryContainerHover
@@ -25,6 +26,8 @@ ComboBox {
     background: Rectangle {
         radius: root.buttonRadius
         color: (root.down && !root.popup.visible) ? root.colBackgroundActive : root.hovered ? root.colBackgroundHover : root.colBackground
+        border.width: root.outlined ? (root.activeFocus ? 2 : 1) : 0
+        border.color: root.activeFocus ? Appearance.colors.colPrimary : Appearance.colors.colLayer0Border
 
         Behavior on color {
             MotionColorAnim {
