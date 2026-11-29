@@ -170,6 +170,7 @@ Item { // Bar content region
         showOnHover: false
         forceActive: GlobalStates.isBarPopupOpen("operations", root.barScreenName)
         irisAnimation: true
+        coordinateHandoff: true
         dismissOnOutsideClick: true
         popupRadius: Appearance.radius.bar
         contentMargin: 0
@@ -182,6 +183,7 @@ Item { // Bar content region
         showOnHover: false
         forceActive: GlobalStates.isBarPopupOpen("utilities", root.barScreenName)
         irisAnimation: true
+        coordinateHandoff: true
         dismissOnOutsideClick: true
         popupRadius: Appearance.radius.bar
         contentMargin: 10
@@ -224,6 +226,7 @@ Item { // Bar content region
         showOnHover: false
         forceActive: GlobalStates.isBarPopupOpen("controls", root.barScreenName)
         irisAnimation: true
+        coordinateHandoff: true
         dismissOnOutsideClick: true
         popupRadius: Appearance.radius.bar
         contentMargin: 0

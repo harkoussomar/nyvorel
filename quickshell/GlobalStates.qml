@@ -17,6 +17,27 @@ Singleton {
     property string activeBarPopup: ""
     property string activeBarPopupScreenName: ""
     property bool syncingBarPopup: false
+    property var barPopupPresentation: null
+    property var queuedBarPopupPresentation: null
+
+    function requestBarPopupPresentation(popup) {
+        if (!root.barPopupPresentation || root.barPopupPresentation === popup) {
+            root.queuedBarPopupPresentation = null
+            root.barPopupPresentation = popup
+        } else {
+            root.queuedBarPopupPresentation = popup
+        }
+    }
+
+    function releaseBarPopupPresentation(popup) {
+        if (root.queuedBarPopupPresentation === popup)
+            root.queuedBarPopupPresentation = null
+        if (root.barPopupPresentation === popup) {
+            const next = root.queuedBarPopupPresentation
+            root.barPopupPresentation = next
+            root.queuedBarPopupPresentation = null
+        }
+    }
 
     function barPopupScreen(screenName) {
         return screenName || Hyprland.focusedMonitor?.name || ""

@@ -60,6 +60,7 @@ Item {
         forceActive: root.popupOpen
         dismissOnOutsideClick: true
         irisAnimation: true
+        coordinateHandoff: true
         popupRadius: Appearance.radius.bar
         contentMargin: 0
         onDismissRequested: GlobalStates.closeBarPopup("keyboardLayout", root.barScreenName)

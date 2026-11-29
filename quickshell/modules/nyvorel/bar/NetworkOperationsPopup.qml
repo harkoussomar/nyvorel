@@ -17,6 +17,7 @@ StyledPopup {
     forceActive: GlobalStates.isBarPopupOpen("network", root.barScreenName)
     dismissOnOutsideClick: true
     irisAnimation: true
+    coordinateHandoff: true
     popupRadius: Appearance.radius.bar
     contentMargin: 0
     onDismissRequested: GlobalStates.closeBarPopup("network", root.barScreenName)

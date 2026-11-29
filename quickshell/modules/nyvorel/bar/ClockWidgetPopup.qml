@@ -12,6 +12,7 @@ import Quickshell.Io
 StyledPopup {
     id: root
     irisAnimation: Appearance.barLayout.axiomComponents
+    coordinateHandoff: true
     popupRadius: Appearance.radius.popup
     popupColor: root.surface
     contentMargin: 13

@@ -11,6 +11,7 @@ StyledPopup {
     id: root
 
     irisAnimation: Appearance.barLayout.axiomComponents
+    coordinateHandoff: true
     popupColor: root.surface
     contentMargin: 13
 

@@ -4,6 +4,7 @@ import qs.modules.common.widgets
 import qs.modules.common.functions
 
 import QtQuick
+import QtQuick.Window
 
 import Quickshell
 import Quickshell.Wayland
@@ -18,6 +19,7 @@ LazyLoader {
     readonly property Item popupContent: contentComponent ? deferredContent.item : contentItem
     property Loader deferredContent: Loader {
         active: root.contentComponent !== null && (root.fadeRequested || hasOpened)
+        asynchronous: root.fadeMotionAllowed
         property bool hasOpened: false
         sourceComponent: root.contentComponent
         // Preserve panel selections and actions in progress after first use.
@@ -39,53 +41,68 @@ LazyLoader {
 
     signal dismissRequested()
 
-    // The primary navbar popups opt into a button-origin reveal.
     property bool irisAnimation: false
+    property bool coordinateHandoff: false
     readonly property bool fadeRequested: root.forceActive
         || (root.showOnHover && root.hoverTarget && root.hoverTarget.containsMouse)
     readonly property bool fadeOptIn: root.irisAnimation
         && Appearance.barLayout.axiomComponents
-    // Geometry belongs to the bar surface; Axiom's edge reveal is separate.
     readonly property bool attachedToBar: Config.options.bar.showBackground
-    readonly property bool fadeMotionAllowed: root.fadeOptIn
-        && root.attachedToBar
-        && !Appearance.reducedMotion
-    property bool fadeRetained: false
-    property bool fadeClosing: false
+    readonly property bool fadeMotionAllowed: root.fadeOptIn && !Appearance.reducedMotion
+    readonly property bool presentationRequested: root.fadeRequested
+        && (!root.coordinateHandoff || GlobalStates.barPopupPresentation === root)
+    readonly property bool preparingPresentation: root.fadeMotionAllowed && root.fadeRequested
+        && root.coordinateHandoff && GlobalStates.queuedBarPopupPresentation === root
+    readonly property bool contentReady: !!popupContent
+        && (!root.contentComponent || (popupContent.implicitWidth > 0 && popupContent.implicitHeight > 0))
+    property bool presentationRetained: false
+    property bool presentationPrepared: false
 
-    // Keep the Wayland surface alive for the edge-collapse animation. This timer
-    // belongs to the outer LazyLoader so unloading won't cancel it.
-    property var fadeUnloadTimer: Timer {
-        interval: 205
-        repeat: false
-        onTriggered: {
-            root.fadeRetained = false
-            root.fadeClosing = false
+    function syncPresentationRequest() {
+        if (coordinateHandoff) {
+            if (fadeRequested) {
+                GlobalStates.requestBarPopupPresentation(root)
+            } else if (!presentationRetained) {
+                GlobalStates.releaseBarPopupPresentation(root)
+            }
+        }
+        syncPresentation()
+    }
+
+    function syncPresentation() {
+        if (!fadeMotionAllowed || (!presentationRequested && !presentationRetained)) {
+            presentationRetained = presentationRequested && contentReady
+            if (!fadeRequested && coordinateHandoff)
+                GlobalStates.releaseBarPopupPresentation(root)
+        } else if (presentationRequested && contentReady) {
+            presentationRetained = true
         }
     }
 
-    function syncFadeVisibility() {
-        if (!fadeMotionAllowed) {
-            fadeUnloadTimer.stop()
-            fadeClosing = false
-            fadeRetained = false
+    function finishPresentation() {
+        if (presentationRequested)
             return
-        }
-        if (fadeRequested) {
-            fadeUnloadTimer.stop()
-            fadeClosing = false
-            fadeRetained = true
-        } else if (fadeRetained && !fadeClosing) {
-            fadeClosing = true
-            fadeUnloadTimer.restart()
-        }
+        presentationRetained = false
+        if (coordinateHandoff)
+            GlobalStates.releaseBarPopupPresentation(root)
     }
 
-    onFadeRequestedChanged: syncFadeVisibility()
-    onFadeMotionAllowedChanged: syncFadeVisibility()
-    Component.onCompleted: syncFadeVisibility()
+    onFadeRequestedChanged: syncPresentationRequest()
+    onPresentationRequestedChanged: syncPresentation()
+    onContentReadyChanged: syncPresentation()
+    onFadeMotionAllowedChanged: syncPresentation()
+    Component.onCompleted: syncPresentationRequest()
+    Component.onDestruction: {
+        if (coordinateHandoff)
+            GlobalStates.releaseBarPopupPresentation(root)
+    }
 
-    active: root.fadeMotionAllowed ? root.fadeRetained : root.fadeRequested
+    active: root.presentationRetained
+        || (root.contentReady && (root.presentationRequested || root.preparingPresentation))
+    onActiveChanged: {
+        if (!active)
+            presentationPrepared = false
+    }
 
 
     component:
@@ -96,23 +113,8 @@ LazyLoader {
             // Reveal height from a horizontal bar or width from a vertical bar.
             // The panel stays attached to its owning edge throughout.
             readonly property bool fadeEnabled: root.fadeMotionAllowed
-            readonly property var triggerCenter: root.hoverTarget
-                ? root.QsWindow?.mapFromItem(root.hoverTarget,
-                    root.hoverTarget.width / 2, root.hoverTarget.height / 2)
-                : null
-            readonly property real morphOriginX: Math.max(0, Math.min(
-                popupBackground.width,
-                (triggerCenter?.x ?? (margins.left + popupBackground.x
-                    + popupBackground.width / 2)) - margins.left - popupBackground.x))
-            readonly property real morphOriginY: Math.max(0, Math.min(
-                popupBackground.height,
-                (triggerCenter?.y ?? (margins.top + popupBackground.y))
-                    - margins.top - popupBackground.y))
-            readonly property real closedScaleX: Config.options.bar.vertical
-                ? Math.max(0.07, Math.min(0.9,
-                    (root.hoverTarget?.width ?? 32)
-                        / Math.max(1, popupBackground.implicitWidth)))
-                : 1
+            readonly property real closedScaleX: Math.max(0.72,
+                1 - 44 / Math.max(1, popupBackground.implicitWidth))
             readonly property bool joinedHorizontal: root.attachedToBar
                 && !Config.options.bar.vertical
             readonly property bool joinedVertical: root.attachedToBar
@@ -125,51 +127,159 @@ LazyLoader {
             readonly property real barEdgeInset: Appearance.sizes.elevationMargin
                 + (Config.options.bar.cornerStyle === 1
                     ? Appearance.sizes.hyprlandGapsOut : 0)
-            readonly property real closedScaleY: Config.options.bar.vertical
-                ? 1
-                : Math.max(0.07, Math.min(0.9,
-                    (root.hoverTarget?.height ?? 32)
-                        / Math.max(1, popupBackground.implicitHeight)))
-            property real morphScaleX: fadeEnabled ? closedScaleX : 1
-            property real morphScaleY: fadeEnabled ? closedScaleY : 1
+            readonly property real closedScaleY: Math.max(0.72,
+                1 - 44 / Math.max(1, popupBackground.implicitHeight))
+            readonly property real morphScaleX: fadeEnabled && joinedVertical
+                ? closedScaleX + (1 - closedScaleX) * revealProgress : 1
+            readonly property real morphScaleY: fadeEnabled && joinedHorizontal
+                ? closedScaleY + (1 - closedScaleY) * revealProgress : 1
+            readonly property real detachedOffset: fadeEnabled && !root.attachedToBar
+                ? 12 * (1 - revealProgress) * (Config.options.bar.bottom ? 1 : -1) : 0
+            readonly property bool handoff: root.coordinateHandoff
+                && !!GlobalStates.queuedBarPopupPresentation
+            readonly property bool waitingForHandoff: handoff
+                && !(GlobalStates.queuedBarPopupPresentation?.presentationPrepared ?? false)
+            readonly property color surfaceFill: root.attachedToBar
+                ? Appearance.barVisual.attachedSurfaceFill : root.popupColor
+            readonly property bool keepGlassOpacity: root.coordinateHandoff
+                && Config.options.appearance.transparency.enable && surfaceFill.a < 1
+            // Fade the controls independently to keep the tint and blur eligibility steady.
+            readonly property real paintedSurfaceOpacity: keepGlassOpacity
+                ? (surfaceOpacity > 0.01 ? 1 : 0) : surfaceOpacity
+            property real revealProgress: fadeEnabled ? 0 : 1
+            property real surfaceOpacity: fadeEnabled ? 0 : 1
+            property real contentOpacity: fadeEnabled ? 0 : 1
+            property bool presentedFrame: false
+            property bool waitingForFrame: false
+            property bool preparedForHandoff: false
+            property int exitDuration: 0
+            property real exitSurfaceOpacity: 0
+            // Swap prepared surfaces through a faint backing while their text stays separate.
+            readonly property real handoffSurfaceOpacity: 0.28
+            readonly property bool acceptsPopupInput: root.presentationRequested
+                && (!fadeEnabled || presentedFrame)
+
+            function duration(milliseconds) {
+                return Math.max(1, Math.round(milliseconds * Appearance.motionScale))
+            }
+
             function beginFadeEntrance() {
+                handoffDeadline.stop()
                 morphOut.stop()
                 morphIn.stop()
                 if (!fadeEnabled) {
-                    morphScaleX = 1
-                    morphScaleY = 1
+                    waitingForFrame = false
+                    firstFrameFallback.stop()
+                    revealProgress = 1
+                    surfaceOpacity = 1
+                    contentOpacity = 1
                     return
                 }
-                // Reopening continues from the current height.
-                morphIn.start()
+                if (presentedFrame) {
+                    if (preparedForHandoff) {
+                        surfaceOpacity = Math.max(surfaceOpacity, handoffSurfaceOpacity)
+                        preparedForHandoff = false
+                    }
+                    morphIn.start()
+                } else
+                    prepareFirstFrame()
             }
 
             function beginFadeExit() {
+                handoffDeadline.stop()
+                waitingForFrame = false
+                firstFrameFallback.stop()
                 if (!fadeEnabled)
                     return
                 morphIn.stop()
+                if (surfaceOpacity < 0.01) {
+                    Qt.callLater(root.finishPresentation)
+                    return
+                }
                 morphOut.stop()
+                exitDuration = duration(handoff ? 82 : 145)
+                exitSurfaceOpacity = handoff && !waitingForHandoff
+                    ? Math.min(surfaceOpacity, handoffSurfaceOpacity) : 0
                 morphOut.start()
+            }
+
+            function syncFadeExit() {
+                if (root.presentationRequested || morphOut.running)
+                    return
+                if (!waitingForHandoff)
+                    beginFadeExit()
+                else if (!handoffDeadline.running)
+                    handoffDeadline.start()
+            }
+
+            function prepareFirstFrame() {
+                if (presentedFrame || waitingForFrame)
+                    return
+                waitingForFrame = true
+                firstFrameFallback.restart()
+            }
+
+            function startAfterFrame() {
+                if (!waitingForFrame || (!root.presentationRequested && !root.preparingPresentation))
+                    return
+                waitingForFrame = false
+                firstFrameFallback.stop()
+                presentedFrame = true
+                preparedForHandoff = !root.presentationRequested && root.preparingPresentation
+                root.presentationPrepared = true
+                if (root.presentationRequested)
+                    morphIn.start()
+            }
+
+            Timer {
+                id: firstFrameFallback
+                interval: 180
+                onTriggered: popupWindow.startAfterFrame()
+            }
+
+            Timer {
+                id: handoffDeadline
+                interval: 360
+                onTriggered: {
+                    if (!root.presentationRequested)
+                        popupWindow.beginFadeExit()
+                }
+            }
+
+            Connections {
+                target: popupBackground.Window.window
+                enabled: popupWindow.waitingForFrame
+                function onFrameSwapped() { Qt.callLater(popupWindow.startAfterFrame) }
+            }
+
+            onWaitingForHandoffChanged: {
+                if (!waitingForHandoff && root.presentationRetained)
+                    Qt.callLater(popupWindow.syncFadeExit)
             }
 
             ParallelAnimation {
                 id: morphIn
-                NumberAnimation { target: popupWindow; property: "morphScaleX"; to: 1; duration: 255; easing.type: Easing.OutCubic }
-                NumberAnimation { target: popupWindow; property: "morphScaleY"; to: 1; duration: 255; easing.type: Easing.OutCubic }
+                NumberAnimation { target: popupWindow; property: "revealProgress"; to: 1; duration: popupWindow.duration(220); easing.type: Easing.OutCubic }
+                NumberAnimation { target: popupWindow; property: "surfaceOpacity"; to: 1; duration: popupWindow.duration(140); easing.type: Easing.OutQuad }
+                NumberAnimation { target: popupWindow; property: "contentOpacity"; to: 1; duration: popupWindow.duration(160); easing.type: Easing.OutQuad }
             }
             ParallelAnimation {
                 id: morphOut
-                NumberAnimation { target: popupWindow; property: "morphScaleX"; to: popupWindow.closedScaleX; duration: 185; easing.type: Easing.InCubic }
-                NumberAnimation { target: popupWindow; property: "morphScaleY"; to: popupWindow.closedScaleY; duration: 185; easing.type: Easing.InCubic }
+                NumberAnimation { target: popupWindow; property: "revealProgress"; to: 0; duration: popupWindow.exitDuration; easing.type: Easing.InOutQuad }
+                NumberAnimation { target: popupWindow; property: "surfaceOpacity"; to: popupWindow.exitSurfaceOpacity; duration: popupWindow.exitDuration; easing.type: Easing.OutQuad }
+                NumberAnimation { target: popupWindow; property: "contentOpacity"; to: 0; duration: Math.round(popupWindow.exitDuration * 0.55); easing.type: Easing.OutQuad }
+                onFinished: Qt.callLater(root.finishPresentation)
             }
             Connections {
                 target: root
-                function onFadeClosingChanged() {
-                    if (!popupWindow.fadeEnabled)
-                        return
-                    if (root.fadeClosing)
-                        popupWindow.beginFadeExit()
-                    else if (root.fadeRequested)
+                function onPresentationRequestedChanged() {
+                    if (root.presentationRequested)
+                        popupWindow.beginFadeEntrance()
+                    else
+                        Qt.callLater(popupWindow.syncFadeExit)
+                }
+                function onFadeMotionAllowedChanged() {
+                    if (root.presentationRequested)
                         popupWindow.beginFadeEntrance()
                 }
             }
@@ -182,6 +292,7 @@ LazyLoader {
 
             WlrLayershell.keyboardFocus:
                 root.dismissOnOutsideClick
+                && root.presentationRequested
                 && root.forceActive
                     ? WlrKeyboardFocus.OnDemand
                     : WlrKeyboardFocus.None
@@ -196,6 +307,7 @@ LazyLoader {
                 onTriggered:
                     popupWindow.dismissArmed =
                         root.dismissOnOutsideClick
+                        && root.presentationRequested
                         && root.forceActive
             }
 
@@ -205,6 +317,7 @@ LazyLoader {
 
                 if (
                     root.dismissOnOutsideClick
+                    && root.presentationRequested
                     && root.forceActive
                 ) {
                     dismissArmTimer.restart()
@@ -213,13 +326,20 @@ LazyLoader {
 
             Component.onCompleted: {
                 popupWindow.syncDismissGrab()
-                popupWindow.beginFadeEntrance()
+                if (root.presentationRequested)
+                    popupWindow.beginFadeEntrance()
+                else if (root.preparingPresentation)
+                    popupWindow.prepareFirstFrame()
             }
 
             Connections {
                 target: root
 
                 function onForceActiveChanged() {
+                    popupWindow.syncDismissGrab()
+                }
+
+                function onPresentationRequestedChanged() {
                     popupWindow.syncDismissGrab()
                 }
 
@@ -251,6 +371,7 @@ LazyLoader {
                 sequence: "Esc"
                 enabled:
                     root.dismissOnOutsideClick
+                    && root.presentationRequested
                     && root.forceActive
 
                 onActivated:
@@ -294,20 +415,21 @@ LazyLoader {
 
 
             mask: Region {
-                item: root.fadeOptIn ? null : popupBackground
+                item: popupWindow.acceptsPopupInput && !root.fadeOptIn ? popupBackground : null
                 x: root.fadeOptIn ? popupWindow.morphRegionX : 0
                 y: root.fadeOptIn ? popupWindow.morphRegionY : 0
-                width: root.fadeOptIn ? popupWindow.morphRegionWidth : 0
-                height: root.fadeOptIn ? popupWindow.morphRegionHeight : 0
+                width: popupWindow.acceptsPopupInput && root.fadeOptIn ? popupWindow.morphRegionWidth : 0
+                height: popupWindow.acceptsPopupInput && root.fadeOptIn ? popupWindow.morphRegionHeight : 0
             }
 
             readonly property int morphRegionX: popupWindow.joinedVertical
                 ? Math.floor(popupBackground.x)
                 : Math.floor(popupBackground.x
-                    + morphOriginX * (1 - morphScaleX))
+                    + (Config.options.bar.vertical ? detachedOffset : 0))
             readonly property int morphRegionY: root.attachedToBar
                 ? Math.floor(popupBackground.y)
-                : Math.floor(popupBackground.y + morphOriginY * (1 - morphScaleY))
+                : Math.floor(popupBackground.y
+                    + (Config.options.bar.vertical ? 0 : detachedOffset))
             readonly property int morphRegionWidth: popupWindow.joinedVertical
                 ? Math.ceil(popupBackground.width) + 1
                 : Math.ceil(popupBackground.width * morphScaleX) + 1
@@ -398,11 +520,11 @@ LazyLoader {
             // glass-system-v2.3b-shape
             Region {
                 id: glassPopupVisibleMask
-                item: root.fadeOptIn ? null : popupBackground
+                item: !root.fadeOptIn && popupWindow.paintedSurfaceOpacity > 0.01 ? popupBackground : null
                 x: root.fadeOptIn ? popupWindow.morphRegionX : 0
                 y: root.fadeOptIn ? popupWindow.morphRegionY : 0
-                width: root.fadeOptIn ? popupWindow.morphRegionWidth : 0
-                height: root.fadeOptIn ? popupWindow.morphRegionHeight : 0
+                width: root.fadeOptIn && popupWindow.paintedSurfaceOpacity > 0.01 ? popupWindow.morphRegionWidth : 0
+                height: root.fadeOptIn && popupWindow.paintedSurfaceOpacity > 0.01 ? popupWindow.morphRegionHeight : 0
             }
             HyprlandWindow.visibleMask:
                 Config.options.appearance.transparency.enable
@@ -422,12 +544,10 @@ LazyLoader {
             StyledRectangularShadow {
                 visible: !root.attachedToBar
                 target: popupBackground
-                opacity: 1
-                transform: Scale {
-                    origin.x: popupWindow.morphOriginX
-                    origin.y: popupWindow.morphOriginY
-                    xScale: root.fadeOptIn ? popupWindow.morphScaleX : 1
-                    yScale: root.fadeOptIn ? popupWindow.morphScaleY : 1
+                opacity: popupWindow.surfaceOpacity
+                transform: Translate {
+                    x: Config.options.bar.vertical ? popupWindow.detachedOffset : 0
+                    y: Config.options.bar.vertical ? 0 : popupWindow.detachedOffset
                 }
             }
 
@@ -500,8 +620,8 @@ LazyLoader {
                 }
                 clip: root.attachedToBar
 
-                color:
-                    root.attachedToBar ? "transparent" : root.popupColor
+                color: root.attachedToBar ? "transparent" : popupWindow.surfaceFill
+                opacity: popupWindow.paintedSurfaceOpacity
 
                 radius:
                     root.attachedToBar ? 0 : root.popupRadius
@@ -511,13 +631,9 @@ LazyLoader {
                 border.color:
                     Appearance.colors.colLayer0Border
 
-                transform: Scale {
-                    origin.x: popupWindow.morphOriginX
-                    origin.y: popupWindow.morphOriginY
-                    xScale: root.fadeOptIn && !popupWindow.joinedVertical
-                        ? popupWindow.morphScaleX : 1
-                    yScale: root.fadeOptIn && !popupWindow.joinedHorizontal
-                        ? popupWindow.morphScaleY : 1
+                transform: Translate {
+                    x: Config.options.bar.vertical ? popupWindow.detachedOffset : 0
+                    y: Config.options.bar.vertical ? 0 : popupWindow.detachedOffset
                 }
 
                 AttachedBarSurface {
@@ -528,13 +644,13 @@ LazyLoader {
                     vertical: popupWindow.joinedVertical
                     reverse: popupWindow.joinedRight || popupWindow.joinedBottom
                     cornerRadius: root.popupRadius
-                    fillColor: Appearance.barVisual.attachedSurfaceFill
+                    fillColor: popupWindow.surfaceFill
                     strokeColor: Appearance.colors.colLayer0Border
                 }
 
-                // Clip a full-size content plane as the surface grows. Text
-                // keeps its natural size; no opacity animation is needed.
                 Item {
+                    enabled: popupWindow.acceptsPopupInput
+                    opacity: popupWindow.contentOpacity
                     x: popupWindow.joinedHorizontal
                         ? popupWindow.joinedInset
                         : popupWindow.joinedRight

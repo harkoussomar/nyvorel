@@ -164,5 +164,6 @@ Item {
     MediaPopup {
         hoverTarget: mediaButton
         forceActive: root.popupOpen
+        coordinateHandoff: true
     }
 }

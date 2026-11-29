@@ -113,6 +113,7 @@ Item {
                 showOnHover: false
                 forceActive: root.trayOverflowOpen && root.unpinnedItems.length > 0
                 irisAnimation: Appearance.barLayout.axiomComponents
+                coordinateHandoff: true
 
                 GridLayout {
                     id: trayOverflowLayout
