@@ -2,21 +2,45 @@
 
 runtime="${XDG_RUNTIME_DIR:?Nyvorel recording requires XDG_RUNTIME_DIR}"
 state="$runtime/nyvorel-recording.json"
+result="$runtime/nyvorel-recording-result.json"
+thumbnail="$runtime/nyvorel-recording-thumbnail.png"
 socket="$runtime/nyvorel-recorder.sock"
 run_lock="$runtime/nyvorel-recording.lock"
 control_lock="$runtime/nyvorel-recording-control.lock"
 umask 077
+preview=false
 
 write_state() {
     local temp
     temp=$(mktemp "$state.XXXXXX") || return
-    if jq -cn --arg phase "$1" --arg screen "$2" --argjson elapsed "$3" --argjson since "$4" \
-        '{phase:$phase,screen:$screen,elapsed:$elapsed,since:$since}' > "$temp"; then
+    if jq -cn --arg phase "$1" --arg screen "$2" --argjson elapsed "$3" --argjson since "$4" --argjson preview "$preview" \
+        '{phase:$phase,screen:$screen,elapsed:$elapsed,since:$since,preview:$preview}' > "$temp"; then
         mv -f -- "$temp" "$state"
     else
         rm -f -- "$temp"
         return 1
     fi
+}
+
+publish_preview() {
+    local recording=$1 image= temp
+    if command -v ffmpeg >/dev/null && temp=$(mktemp --suffix=.png "$thumbnail.XXXXXX"); then
+        if timeout 4 ffmpeg -nostdin -loglevel error -y -i "$recording" -frames:v 1 \
+            -vf 'scale=640:360:force_original_aspect_ratio=decrease' "$temp" && [[ -s "$temp" ]] && mv -f -- "$temp" "$thumbnail"; then
+            image=$thumbnail
+        else
+            rm -f -- "$temp"
+        fi
+    fi
+    temp=$(mktemp "$result.XXXXXX") || return 1
+    if jq -cn --arg path "$recording" --arg thumbnail "$image" --arg screen "$monitor" \
+        --argjson finishedAt "$(date +%s%3N)" \
+        '{kind:"video",path:$path,thumbnail:$thumbnail,screenName:$screen,finishedAt:$finishedAt}' > "$temp" &&
+        mv -f -- "$temp" "$result"; then
+        return 0
+    fi
+    rm -f -- "$temp"
+    return 1
 }
 
 case "${1:-}" in
@@ -30,6 +54,7 @@ case "${1:-}" in
         [[ -S "$socket" && -s "$state" ]] || exit 1
         read -r phase elapsed since < <(jq -r '[.phase,.elapsed,.since] | @tsv' "$state")
         screen=$(jq -r .screen "$state")
+        preview=$(jq -r '.preview == true' "$state")
         now=$(date +%s%3N)
         case "$1:$phase" in
             --pause:recording)
@@ -72,6 +97,7 @@ while (($#)); do
         --fullscreen) fullscreen=true ;;
         --sound|--system-audio) system_audio=true ;;
         --microphone) microphone=true ;;
+        --preview) preview=true ;;
         *) exit 2 ;;
     esac
     shift
@@ -144,7 +170,10 @@ if [[ ! -S "$socket" ]] || ! timeout 12 gsr-cli -ipc "$socket" set-paused false 
     exit 1
 fi
 write_state recording "$monitor" 0 "$(date +%s%3N)"
-if wait "$recorder"; then
+if wait "$recorder" && recording=$(realpath -e -- "$output") && [[ -s "$recording" ]]; then
+    if "$preview" && publish_preview "$recording"; then
+        exit 0
+    fi
     (
         # Notification actions wait for a response. Release this copy of the
         # recording lock so a saved notification never blocks the next capture.
@@ -152,7 +181,6 @@ if wait "$recorder"; then
         action=$(timeout 90s notify-send -a Recorder -i video-x-generic \
             --action="open=Open recording" --action="folder=Open folder" \
             "Recording saved" "${output##*/}") || exit 0
-        recording=$(realpath -e -- "$output") || exit 0
         case "$action" in
             open) xdg-open "$recording" ;;
             folder) xdg-open "$(dirname -- "$recording")" ;;

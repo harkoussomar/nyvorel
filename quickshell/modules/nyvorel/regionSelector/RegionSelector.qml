@@ -30,7 +30,7 @@ Scope {
             Quickshell.execDetached(["notify-send", "-a", "Nyvorel", Translation.tr("The selected display is unavailable")]);
             return;
         }
-        const scale = Hyprland.monitorFor(screen)?.scale ?? 1;
+        const scale = Hyprland.monitorFor(screen)?.scale || screen.devicePixelRatio || 1;
         const x = Math.max(0, Math.min(screen.width - 1, request.x));
         const y = Math.max(0, Math.min(screen.height - 1, request.y));
         const width = Math.min(screen.width - x, request.width);
@@ -62,13 +62,21 @@ Scope {
     function previewAction(action) {
         if (!latestCapture)
             return;
-        const path = action === "folder" ? latestCapture.savedPath : latestCapture.path;
+        const path = action === "folder" && latestCapture.kind !== "video" ? latestCapture.savedPath : latestCapture.path;
         if (!path)
             return;
         const command = ScreenshotAction.fileAction(path, action);
         if (command.length)
             Quickshell.execDetached(command);
         previewShown = false;
+    }
+
+    function presentCapture(result) {
+        if (priorPreviewPath)
+            Quickshell.execDetached(["rm", "-f", "--", priorPreviewPath]);
+        priorPreviewPath = latestCapture?.kind === "video" ? "" : latestCapture?.path ?? "";
+        latestCapture = result;
+        previewShown = !GlobalStates.regionSelectorOpen;
     }
 
     Process {
@@ -81,11 +89,7 @@ Scope {
                 result = code === 0 && status === 0 ? JSON.parse(output.text) : null;
             } catch (error) {}
             if (result && job && result.path === job.previewPath) {
-                if (root.priorPreviewPath)
-                    Quickshell.execDetached(["rm", "-f", "--", root.priorPreviewPath]);
-                root.priorPreviewPath = root.latestCapture?.path ?? "";
-                root.latestCapture = Object.assign(result, { screenName: job.screenName });
-                root.previewShown = !GlobalStates.regionSelectorOpen;
+                root.presentCapture(Object.assign(result, { screenName: job.screenName }));
             } else if (job) {
                 Quickshell.execDetached(["rm", "-f", "--", job.previewPath]);
             }
@@ -95,20 +99,36 @@ Scope {
     }
 
     Component.onDestruction: {
-        const files = [priorPreviewPath, latestCapture?.path, captureProcess.job?.previewPath].filter(Boolean);
+        const files = [priorPreviewPath, latestCapture?.kind === "video" ? "" : latestCapture?.path,
+            captureProcess.job?.previewPath].filter(Boolean);
         if (files.length)
             Quickshell.execDetached(["rm", "-f", "--", ...files]);
     }
 
     LazyLoader {
+        id: capturePreview
         active: root.previewShown
         component: CapturePreview {
-            screen: root.screenByName(root.latestCapture?.screenName)
+            screen: root.screenByName(root.latestCapture?.screenName) ?? Quickshell.screens[0]
             capture: root.latestCapture
             shown: root.previewShown
             onActionRequested: action => root.previewAction(action)
             onDismissed: root.previewShown = false
         }
+    }
+
+    GlobalShortcut {
+        name: "capturePreviewClick"
+        description: "Dismiss the capture preview when clicking outside"
+        onPressed: {
+            if (root.previewShown)
+                Qt.callLater(root.dismissPreviewOutside);
+        }
+    }
+
+    function dismissPreviewOutside() {
+        if (previewShown && capturePreview.item && !capturePreview.item.pointerInside)
+            previewShown = false;
     }
 
     function dismiss() {
@@ -120,7 +140,10 @@ Scope {
     property bool systemAudio: true
     property bool microphone: false
 
-    RecordingSession { id: recording }
+    RecordingSession {
+        id: recording
+        onSaved: result => root.presentCapture(result)
+    }
     
     Variants {
         model: Quickshell.screens
@@ -135,8 +158,10 @@ Scope {
                 onCaptureRequested: request => root.takeCapture(request)
                 onModeSelected: mode => root.selectionMode = mode
                 recordingAvailable: !recording.active
-                onRecordingRequested: (args, delay, screenName) => recording.start(args, delay, screenName)
-                onRecordingModeRequested: root.toggleRecordingMode()
+                onRecordingRequested: (args, delay, screenName, bounds) => recording.start(args, delay, screenName, bounds)
+                onRecordingModeRequested: enabled => root.selectRecordingMode(enabled)
+                onTextModeRequested: root.toggleTextMode()
+                onColorModeRequested: root.toggleColorMode()
                 systemAudio: root.systemAudio
                 microphone: root.microphone
                 onSystemAudioToggled: root.systemAudio = !root.systemAudio
@@ -157,28 +182,48 @@ Scope {
     }
 
     function search() {
+        root.previewShown = false
         root.action = RegionSelection.SnipAction.Search
         root.selectionMode = "region"
         GlobalStates.regionSelectorOpen = true
     }
 
     function ocr() {
+        root.previewShown = false
         root.action = RegionSelection.SnipAction.CharRecognition
         root.selectionMode = "region"
         GlobalStates.regionSelectorOpen = true
     }
 
-    function toggleRecordingMode() {
-        if (root.action === RegionSelection.SnipAction.Record) {
-            root.action = RegionSelection.SnipAction.Copy;
-        } else if (!recording.active) {
-            root.action = RegionSelection.SnipAction.Record;
+    function selectRecordingMode(enabled) {
+        if (enabled && recording.active)
+            return;
+        if (enabled && root.selectionMode === "window")
+            root.selectionMode = "region";
+        root.action = enabled ? RegionSelection.SnipAction.Record : RegionSelection.SnipAction.Copy;
+    }
+
+    function toggleTextMode() {
+        if (root.action === RegionSelection.SnipAction.CharRecognition)
+            root.selectRecordingMode(false);
+        else
+            root.ocr();
+    }
+
+    function toggleColorMode() {
+        if (root.action === RegionSelection.SnipAction.PickColor) {
+            root.selectRecordingMode(false);
+        } else {
+            root.action = RegionSelection.SnipAction.PickColor;
+            root.selectionMode = "region";
         }
     }
 
     function record(withAudio) {
-        if (recording.active)
+        if (recording.active) {
+            recording.control("stop");
             return;
+        }
         root.systemAudio = withAudio;
         root.microphone = false;
         root.action = RegionSelection.SnipAction.Record;

@@ -18,7 +18,7 @@ PanelWindow {
     color: "transparent"
     WlrLayershell.namespace: "quickshell:regionSelector"
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: screen?.name === Hyprland.focusedMonitor?.name
+    WlrLayershell.keyboardFocus: screen?.name === (Hyprland.focusedMonitor?.name || Quickshell.screens[0]?.name)
         ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.OnDemand
     exclusionMode: ExclusionMode.Ignore
     anchors {
@@ -29,14 +29,16 @@ PanelWindow {
     }
 
     // TODO: Ask: sidebar AI
-    enum SnipAction { Copy, Edit, Search, CharRecognition, Record }
+    enum SnipAction { Copy, Edit, Search, CharRecognition, Record, PickColor }
     property var action: RegionSelection.SnipAction.Copy
     property string selectionMode: "region"
     signal dismiss()
     signal modeSelected(string mode)
     signal captureRequested(var request)
-    signal recordingRequested(var args, int delay, string screenName)
-    signal recordingModeRequested()
+    signal recordingRequested(var args, int delay, string screenName, rect bounds)
+    signal recordingModeRequested(bool record)
+    signal textModeRequested()
+    signal colorModeRequested()
     signal systemAudioToggled()
     signal microphoneToggled()
 
@@ -49,7 +51,11 @@ PanelWindow {
     property int delaySeconds: 0
     property var precisionRegion: null
     readonly property bool screenMode: selectionMode === "screen"
-    readonly property bool canConfirm: screenMode || !!precisionRegion
+    readonly property bool windowMode: selectionMode === "window"
+    readonly property bool textMode: action === RegionSelection.SnipAction.CharRecognition
+    readonly property bool colorMode: action === RegionSelection.SnipAction.PickColor
+    readonly property bool reviewRegion: precision || isRecording
+    readonly property bool canConfirm: !colorMode && (screenMode || !!precisionRegion)
 
     onSelectionModeChanged: {
         precisionRegion = null;
@@ -129,7 +135,7 @@ PanelWindow {
     readonly property real falsePositivePreventionRatio: 0.85
 
     readonly property HyprlandMonitor hyprlandMonitor: Hyprland.monitorFor(screen)
-    readonly property real monitorScale: hyprlandMonitor?.scale ?? 1
+    readonly property real monitorScale: hyprlandMonitor?.scale || screen?.devicePixelRatio || 1
     readonly property real monitorOffsetX: hyprlandMonitor?.x ?? screen?.x ?? 0
     readonly property real monitorOffsetY: hyprlandMonitor?.y ?? screen?.y ?? 0
     readonly property var monitorState: HyprlandData.monitors.find(monitor => monitor.name === screen?.name)
@@ -214,9 +220,9 @@ PanelWindow {
             }))
     }
 
-    property bool enableWindowRegions: !screenMode && Config.options.regionSelector.targetRegions.windows
-    property bool enableLayerRegions: Config.options.regionSelector.targetRegions.layers && !screenMode
-    property bool enableContentRegions: Config.options.regionSelector.targetRegions.content && !screenMode
+    property bool enableWindowRegions: windowMode || (!colorMode && !screenMode && Config.options.regionSelector.targetRegions.windows)
+    property bool enableLayerRegions: !colorMode && !windowMode && !screenMode && Config.options.regionSelector.targetRegions.layers
+    property bool enableContentRegions: !colorMode && selectionMode === "region" && Config.options.regionSelector.targetRegions.content
     property real targetRegionOpacity: Config.options.regionSelector.targetRegions.opacity
     property bool contentRegionOpacity: Config.options.regionSelector.targetRegions.contentRegionOpacity
 
@@ -358,7 +364,7 @@ PanelWindow {
 
 
     function updateTargetedRegion(x, y) {
-        if (screenMode || precisionRegion)
+        if (screenMode || colorMode || precisionRegion)
             return;
         const target = TargetPolicy.bestTargetAt(
             x,
@@ -462,10 +468,8 @@ PanelWindow {
         const y = Math.max(0, bounds.y);
         const width = Math.min(screen.width, bounds.x + bounds.width) - x;
         const height = Math.min(screen.height, bounds.y + bounds.height) - y;
-        if (width <= 0 || height <= 0) {
-            root.dismiss();
+        if (width <= 0 || height <= 0)
             return;
-        }
 
         if (isRecording) {
             const args = screenMode
@@ -477,7 +481,7 @@ PanelWindow {
                 args.push("--microphone");
             if (!recordingAvailable)
                 return;
-            recordingRequested(args, delaySeconds, screen.name);
+            recordingRequested(args, delaySeconds, screen.name, Qt.rect(x, y, width, height));
             dismiss();
             return;
         }
@@ -516,6 +520,14 @@ PanelWindow {
             Quickshell.execDetached(["rm", "-f", "--", root.screenshotPath]);
     }
 
+    function pickColor(x, y) {
+        const pixelX = Math.floor(Math.max(0, Math.min(screen.width - 1, x)) * monitorScale);
+        const pixelY = Math.floor(Math.max(0, Math.min(screen.height - 1, y)) * monitorScale);
+        root.screenshotHandedOff = true;
+        Quickshell.execDetached(ScreenshotAction.pickColor(screenshotPath, pixelX, pixelY));
+        root.dismiss();
+    }
+
     function handleKey(event) {
         const key = event.key;
         if (key === Qt.Key_Escape) {
@@ -524,16 +536,22 @@ PanelWindow {
             if (!canConfirm)
                 return;
             confirmCapture();
-        } else if (supportsCaptureOptions && key === Qt.Key_P && selectionMode === "region") {
+        } else if (isScreenshot && key === Qt.Key_P && selectionMode === "region") {
             togglePrecision();
         } else if (supportsCaptureOptions && key === Qt.Key_D) {
             cycleDelay();
-        } else if (supportsCaptureOptions && key === Qt.Key_V) {
-            recordingModeRequested();
+        } else if ((supportsCaptureOptions || textMode || colorMode) && key === Qt.Key_V) {
+            recordingModeRequested(!isRecording);
+        } else if ((isScreenshot || textMode || colorMode) && key === Qt.Key_T) {
+            textModeRequested();
+        } else if ((isScreenshot || textMode || colorMode) && key === Qt.Key_C) {
+            colorModeRequested();
         } else if (key === Qt.Key_1) {
             modeSelected("region");
         } else if (supportsCaptureOptions && (key === Qt.Key_2 || key === Qt.Key_3)) {
             modeSelected("screen");
+        } else if (isScreenshot && key === Qt.Key_W) {
+            modeSelected("window");
         } else if (precisionRegion && [Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down].includes(key)) {
             const step = event.modifiers & Qt.ControlModifier ? 10 : 1;
             nudgeSelection(key === Qt.Key_Left ? -step : key === Qt.Key_Right ? step : 0,
@@ -575,14 +593,26 @@ PanelWindow {
                 root.updateTargetedRegion(mouse.x, mouse.y);
             }
             onReleased: (mouse) => {
-                if (root.screenMode) {
-                    root.dragging = false;
-                    root.confirmCapture(mouse.button);
+                if (root.colorMode) {
+                    if (mouse.button === Qt.LeftButton)
+                        root.pickColor(mouse.x, mouse.y);
                     return;
                 }
-                if (root.precision && root.supportsCaptureOptions && !root.screenMode
+                if (root.screenMode) {
+                    root.dragging = false;
+                    if (!root.isRecording)
+                        root.confirmCapture(mouse.button);
+                    return;
+                }
+                if (root.windowMode) {
+                    root.dragging = false;
+                    if (root.targetedRegionValid())
+                        root.snip(root.targetedBounds(), root.targetedRegionRadius, mouse.button);
+                    return;
+                }
+                if (root.reviewRegion && root.supportsCaptureOptions
                     && mouse.button === Qt.LeftButton) {
-                    if (root.regionWidth > 0 && root.regionHeight > 0)
+                    if (root.regionWidth >= 2 && root.regionHeight >= 2)
                         root.precisionRegion = { x: root.regionX, y: root.regionY, width: root.regionWidth, height: root.regionHeight };
                     root.dragging = false;
                     return;
@@ -599,7 +629,7 @@ PanelWindow {
             }
             onPositionChanged: (mouse) => {
                 root.updateTargetedRegion(mouse.x, mouse.y);
-                if (!root.dragging || root.screenMode) return;
+                if (!root.dragging || root.screenMode || root.windowMode) return;
                 root.draggingX = mouse.x;
                 root.draggingY = mouse.y;
                 root.dragDiffX = mouse.x - root.dragStartX;
@@ -609,7 +639,7 @@ PanelWindow {
             Loader {
                 z: 2
                 anchors.fill: parent
-                active: !root.screenMode
+                active: !root.screenMode && !root.colorMode
                 sourceComponent: RectCornersSelectionDetails {
                     regionX: root.regionX
                     regionY: root.regionY
@@ -631,7 +661,7 @@ PanelWindow {
             }
 
             CursorGuide {
-                visible: !root.supportsCaptureOptions
+                visible: !root.supportsCaptureOptions && !root.textMode && !root.colorMode
                 z: 9999
                 x: root.dragging ? root.regionX + root.regionWidth : mouseArea.mouseX
                 y: root.dragging ? root.regionY + root.regionHeight : mouseArea.mouseY
@@ -647,7 +677,7 @@ PanelWindow {
             // just like native Settings/window detection.
             Repeater {
                 model: ScriptModel {
-                    values: root.screenMode ? [] : root.registeredShellRegions
+                    values: root.screenMode || root.colorMode ? [] : root.registeredShellRegions
                 }
 
                 delegate: TargetRegion {
@@ -791,7 +821,7 @@ PanelWindow {
                 y: root.regionY
                 width: root.regionWidth
                 height: root.regionHeight
-                enabled: !!root.precisionRegion
+                enabled: !!root.precisionRegion && !root.colorMode
                 visible: enabled
                 cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
 
@@ -812,18 +842,18 @@ PanelWindow {
             }
 
             Repeater {
-                model: root.precisionRegion ? 4 : 0
+                model: root.precisionRegion && !root.colorMode ? 8 : 0
 
                 delegate: Rectangle {
                     id: handle
 
                     required property int index
-                    readonly property bool onRight: index % 2 === 1
-                    readonly property bool onBottom: index >= 2
-                    width: 12
-                    height: 12
-                    x: root.regionX + (onRight ? root.regionWidth : 0) - width / 2
-                    y: root.regionY + (onBottom ? root.regionHeight : 0) - height / 2
+                    readonly property int xEdge: [-1, 0, 1, -1, 1, -1, 0, 1][index]
+                    readonly property int yEdge: [-1, -1, -1, 0, 0, 1, 1, 1][index]
+                    width: xEdge === 0 ? Math.min(22, root.regionWidth / 3) : 10
+                    height: yEdge === 0 ? Math.min(22, root.regionHeight / 3) : 10
+                    x: root.regionX + (xEdge + 1) * root.regionWidth / 2 - width / 2
+                    y: root.regionY + (yEdge + 1) * root.regionHeight / 2 - height / 2
                     z: 8
                     radius: 3
                     color: Appearance.colors.colPrimary
@@ -832,16 +862,18 @@ PanelWindow {
                     MouseArea {
                         anchors.fill: parent
                         anchors.margins: -5
-                        cursorShape: handle.onRight === handle.onBottom ? Qt.SizeFDiagCursor : Qt.SizeBDiagCursor
+                        cursorShape: handle.xEdge === 0 ? Qt.SizeVerCursor : handle.yEdge === 0
+                            ? Qt.SizeHorCursor : handle.xEdge === handle.yEdge ? Qt.SizeFDiagCursor : Qt.SizeBDiagCursor
+                        onPressed: previewSurface.forceActiveFocus()
                         onPositionChanged: mouse => {
                             if (!pressed || !root.precisionRegion)
                                 return;
                             const point = mapToItem(mouseArea, mouse.x, mouse.y);
                             const box = root.precisionRegion;
-                            const left = handle.onRight ? box.x : Math.max(0, Math.min(box.x + box.width - 1, point.x));
-                            const top = handle.onBottom ? box.y : Math.max(0, Math.min(box.y + box.height - 1, point.y));
-                            const right = handle.onRight ? Math.min(root.screen.width, Math.max(box.x + 1, point.x)) : box.x + box.width;
-                            const bottom = handle.onBottom ? Math.min(root.screen.height, Math.max(box.y + 1, point.y)) : box.y + box.height;
+                            const left = handle.xEdge === -1 ? Math.max(0, Math.min(box.x + box.width - 1, point.x)) : box.x;
+                            const top = handle.yEdge === -1 ? Math.max(0, Math.min(box.y + box.height - 1, point.y)) : box.y;
+                            const right = handle.xEdge === 1 ? Math.min(root.screen.width, Math.max(box.x + 1, point.x)) : box.x + box.width;
+                            const bottom = handle.yEdge === 1 ? Math.min(root.screen.height, Math.max(box.y + 1, point.y)) : box.y + box.height;
                             root.precisionRegion = { x: left, y: top, width: right - left, height: bottom - top };
                         }
                     }
@@ -857,7 +889,9 @@ PanelWindow {
                 z: 11
 
                 selectionMode: root.selectionMode
-                captureOptions: root.supportsCaptureOptions
+                textMode: root.textMode
+                colorMode: root.colorMode
+                captureOptions: root.supportsCaptureOptions || root.textMode || root.colorMode
                 recordingAvailable: root.recordingAvailable
                 precision: root.precision
                 delaySeconds: root.delaySeconds
@@ -868,7 +902,10 @@ PanelWindow {
                 onSelectMode: mode => root.modeSelected(mode)
                 onTogglePrecision: root.togglePrecision()
                 onCycleDelay: root.cycleDelay()
-                onToggleRecordingMode: root.recordingModeRequested()
+                onSelectRecording: enabled => root.recordingModeRequested(enabled)
+                onToggleText: root.textModeRequested()
+                onToggleColor: root.colorModeRequested()
+                onCancel: root.dismiss()
                 onToggleSystemAudio: root.systemAudioToggled()
                 onToggleMicrophone: root.microphoneToggled()
                 onConfirmCapture: root.confirmCapture()

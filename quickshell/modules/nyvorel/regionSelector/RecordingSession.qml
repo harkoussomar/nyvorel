@@ -13,9 +13,13 @@ Scope {
 
     property var queuedArgs: null
     property string queuedScreen: ""
+    property rect captureBounds
     property double deadline: 0
     property double now: Date.now()
     property bool launching: false
+    property bool stopWhenReady: false
+    property double lastResultTime: Date.now()
+    signal saved(var result)
     readonly property var state: {
         try {
             return JSON.parse(stateFile.text());
@@ -23,7 +27,9 @@ Scope {
             return null;
         }
     }
-    readonly property string phase: state?.phase ?? (launching ? "starting" : queuedArgs ? "countdown" : "")
+    readonly property string phase: state?.phase ?? (queuedArgs && now < deadline && showCountdown
+        ? "countdown" : launching || queuedArgs ? "starting" : "")
+    property bool showCountdown: false
     readonly property bool active: phase !== ""
     readonly property var screen: Quickshell.screens.find(candidate =>
         candidate.name === (state?.screen || queuedScreen || Hyprland.focusedMonitor?.name)) ?? Quickshell.screens[0] ?? null
@@ -39,11 +45,22 @@ Scope {
         now = Date.now();
     }
 
-    function start(args, delay, screenName) {
+    onPhaseChanged: {
+        if (stopWhenReady && (phase === "recording" || phase === "paused")) {
+            stopWhenReady = false;
+            Qt.callLater(root.control, "stop");
+        } else if (!phase) {
+            stopWhenReady = false;
+        }
+    }
+
+    function start(args, delay, screenName, bounds) {
         if (active)
             return;
         queuedScreen = screenName;
+        captureBounds = bounds;
         now = Date.now();
+        showCountdown = delay > 0;
         deadline = now + Math.max(180, delay * 1000);
         queuedArgs = args;
     }
@@ -53,6 +70,12 @@ Scope {
             queuedArgs = null;
             return;
         }
+        if (kind === "stop" && phase === "starting") {
+            stopWhenReady = true;
+            return;
+        }
+        if (kind === "stop" && phase === "stopping")
+            return;
         if (!controlProcess.running)
             controlProcess.exec([Directories.recordScriptPath, "--" + kind]);
     }
@@ -65,6 +88,23 @@ Scope {
         onFileChanged: reload()
     }
 
+    FileView {
+        id: resultFile
+        path: Quickshell.env("XDG_RUNTIME_DIR") + "/nyvorel-recording-result.json"
+        printErrors: false
+        watchChanges: true
+        onFileChanged: reload()
+        onLoaded: {
+            try {
+                const result = JSON.parse(text());
+                if (result.finishedAt > root.lastResultTime && result.path) {
+                    root.lastResultTime = result.finishedAt;
+                    root.saved(result);
+                }
+            } catch (error) {}
+        }
+    }
+
     Timer {
         interval: 150
         running: root.active
@@ -75,7 +115,7 @@ Scope {
                 const args = root.queuedArgs;
                 root.launching = true;
                 root.queuedArgs = null;
-                Quickshell.execDetached([Directories.recordScriptPath, ...args]);
+                Quickshell.execDetached([Directories.recordScriptPath, ...args, "--preview"]);
             }
         }
     }
@@ -101,8 +141,10 @@ Scope {
     LazyLoader {
         active: root.active
         component: RecordingControls {
-            screen: root.screen
-            visible: !!root.screen && !GlobalStates.regionSelectorOpen
+            captureScreen: root.screen
+            captureBounds: root.screen?.name === root.queuedScreen && (!root.state || root.state.preview) ? root.captureBounds
+                : Qt.rect(0, 0, root.screen?.width ?? 0, root.screen?.height ?? 0)
+            requested: !GlobalStates.regionSelectorOpen
             phase: root.phase
             seconds: root.phase === "countdown" ? root.secondsRemaining : root.elapsedSeconds
             busy: controlProcess.running

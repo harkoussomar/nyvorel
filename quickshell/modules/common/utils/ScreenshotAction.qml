@@ -33,23 +33,56 @@ Singleton {
         case "copy":
             return ["bash", "-c", 'wl-copy --type image/png < "$1"', "nyvorel-screenshot", path];
         case "annotate":
-            return [Config.options.regionSelector.annotation.useSatty ? "satty" : "swappy", "-f", path];
+            return ["bash", "-c", `
+                if command -v "$2" >/dev/null; then exec "$2" -f "$1"; fi
+                if command -v "$3" >/dev/null; then exec "$3" -f "$1"; fi
+                notify-send -a Nyvorel 'Screenshot' 'Install Swappy or Satty to annotate screenshots.'
+                exit 1
+            `, "nyvorel-screenshot", path,
+                Config.options.regionSelector.annotation.useSatty ? "satty" : "swappy",
+                Config.options.regionSelector.annotation.useSatty ? "swappy" : "satty"];
         case "lens":
             return [Quickshell.shellPath("scripts/system/google-lens-search"), path];
         case "folder":
             return [Quickshell.shellPath("scripts/system/nyvorel-app-launch"), "--open", path.slice(0, path.lastIndexOf("/")) || "/"];
+        case "play":
+            return [Quickshell.shellPath("scripts/system/nyvorel-app-launch"), "--open", path];
+        case "copyPath":
+            return ["wl-copy", "--", path];
         case "ocr":
             return ["bash", "-o", "pipefail", "-c", `
+                if ! command -v tesseract >/dev/null; then
+                    notify-send -a Nyvorel 'Screenshot' 'Install Tesseract and a language pack to extract text.'
+                    exit 1
+                fi
                 langs=$(tesseract --list-langs | awk 'NR>1 && $0!="osd"' | paste -sd+)
-                if [[ -n "$langs" ]] && result=$(tesseract "$1" stdout -l "$langs" 2>/dev/null) &&
+                if [[ -z "$langs" ]]; then
+                    notify-send -a Nyvorel 'Screenshot' 'Install a Tesseract language pack to extract text.'
+                    exit 1
+                fi
+                if result=$(tesseract "$1" stdout -l "$langs" 2>/dev/null) &&
                     [[ "$result" =~ [^[:space:]] ]] && printf '%s' "$result" | wl-copy; then
                     notify-send -a Nyvorel 'Screenshot' 'Recognized text copied to the clipboard.'
                 else
                     notify-send -a Nyvorel 'Screenshot' 'No text could be copied from this capture.'
+                    exit 1
                 fi
             `, "nyvorel-screenshot", path];
         }
         return [];
+    }
+
+    function pickColor(path, x, y) {
+        return ["bash", "-c", `
+            trap 'rm -f -- "$1"' EXIT
+            if value=$(magick "$1" -alpha off -colorspace sRGB -depth 8 -format "%[hex:p{$2,$3}]" info:) &&
+                [[ "$value" =~ ^[[:xdigit:]]{6}$ ]] && printf '#%s' "$value" | wl-copy; then
+                notify-send -a Nyvorel 'Color copied' "#$value"
+            else
+                notify-send -a Nyvorel 'Screenshot' 'Could not copy a color from this capture.'
+                exit 1
+            fi
+        `, "nyvorel-color", path, String(x), String(y)];
     }
 
     function getCommand(x, y, width, height, screenshotPath, action, saveDir = "", cornerRadius = 0, options = null) {
@@ -77,11 +110,9 @@ Singleton {
             `magick ${quotedPath} `
             + `-crop ${rw}x${rh}+${rx}+${ry}`
             + mask
-        const cropToStdout = `${cropBase} -`
         const cropInPlace = `${cropBase} ${quotedPath}`
         const cleanup = `rm -f -- ${quotedPath}`
         const slurpRegion = `${rx},${ry} ${rw}x${rh}`
-        const annotationCommand = `${Config.options.regionSelector.annotation.useSatty ? "satty" : "swappy"} -f -`;
         switch (action) {
             case ScreenshotAction.Action.Copy: {
                 const destination = root.outputMode;
@@ -94,7 +125,7 @@ Singleton {
                         if [[ -n "$crop" ]]; then rm -f -- "$crop" "$crop.log"; fi
                     }
                     trap cleanup_capture EXIT
-                    notify_failure() { notify-send -a Nyvorel 'Screenshot' "$1"; }
+                    notify_failure() { notify-send -a Nyvorel 'Screenshot' "$1" >&2 || true; }
                     if [[ -n "$5" ]]; then
                         if (( $6 > 0 )); then
                             notify-send -a Nyvorel -t "$(($6 * 700))" 'Screenshot' "Taking the screenshot in $6 seconds."
@@ -136,28 +167,33 @@ Singleton {
                             exit 1
                         fi
                         jq -cn --arg path "$4" --arg savedPath "$saved" --arg mode "$3" --argjson copied "$copied" \\
-                            '{path:$path,savedPath:$savedPath,mode:$mode,copied:$copied}'
-                    else
-                        if [[ "$3" != save && "$copied" == false ]]; then
-                            notify_failure 'Could not copy the screenshot to the clipboard.'
-                        fi
-                        if [[ "$3" != copy && -z "$saved" ]]; then
-                            notify_failure 'Could not save the screenshot to the selected folder.'
-                        fi
+                            '{path:$path,savedPath:$savedPath,mode:$mode,copied:$copied}' || exit 1
+                    fi
+                    if [[ "$3" != save && "$copied" == false ]]; then
+                        notify_failure 'Could not copy the screenshot to the clipboard.'
+                    fi
+                    if [[ "$3" != copy && -z "$saved" ]]; then
+                        notify_failure 'Could not save the screenshot to the selected folder.'
                     fi
                 `, "nyvorel-screenshot", screenshotPath, folder, destination, options?.previewPath ?? "",
                     options?.refreshScreen ?? "", String(options?.delay ?? 0)]
             }
             case ScreenshotAction.Action.Edit:
-                return ["bash", "-c", `${cropToStdout} | ${annotationCommand} && ${cleanup}`]
-                break;
+            case ScreenshotAction.Action.CharRecognition: {
+                const actionCommand = root.fileAction(screenshotPath,
+                    action === ScreenshotAction.Action.Edit ? "annotate" : "ocr");
+                return ["bash", "-c", `capture=$1
+                    shift
+                    trap 'rm -f -- "$capture"' EXIT
+                    if ${cropInPlace}; then "$@"; else
+                        notify-send -a Nyvorel 'Screenshot' 'Could not crop the selected area.'
+                        exit 1
+                    fi`, "nyvorel-screenshot", screenshotPath, ...actionCommand];
+            }
             case ScreenshotAction.Action.Search: {
                 const helper = StringUtils.shellSingleQuoteEscape(Quickshell.shellPath("scripts/system/google-lens-search"))
                 return ["bash", "-c", `if ${cropInPlace}; then exec '${helper}' --consume-capture ${quotedPath}; fi; ${cleanup}; notify-send -a Nyvorel 'Google Lens' 'Could not crop the selected region.'`]
             }
-            case ScreenshotAction.Action.CharRecognition:
-                return ["bash", "-c", `${cropInPlace} && tesseract '${StringUtils.shellSingleQuoteEscape(screenshotPath)}' stdout -l $(tesseract --list-langs | awk 'NR>1{print $1}' | tr '\\n' '+' | sed 's/\\+$/\\n/') | wl-copy && ${cleanup}`]
-                break;
             case ScreenshotAction.Action.Record:
                 return ["bash", "-c", `${Directories.recordScriptPath} --region '${slurpRegion}'`]
                 break;

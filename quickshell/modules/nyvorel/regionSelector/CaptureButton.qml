@@ -15,6 +15,7 @@ Controls.Button {
     property bool showLabel: true
     property bool framed: false
     property bool outerControl: false
+    property bool animateState: false
     property string tooltip: text
     property color foregroundColor: Appearance.material.textPrimary
     property color iconColor: selected || highlighted ? Appearance.material.accent : foregroundColor
@@ -48,6 +49,11 @@ Controls.Button {
             : button.outerControl ? Appearance.material.chromeBorder
             : button.highlighted ? ColorUtils.applyAlpha(Appearance.material.accent, 0.46)
             : Appearance.material.groupBorder
+
+        Behavior on color {
+            enabled: button.animateState && !Appearance.reducedMotion
+            ColorAnimation { duration: Math.round(130 * Appearance.motionScale); easing.type: Easing.OutCubic }
+        }
     }
 
     contentItem: RowLayout {
@@ -58,6 +64,11 @@ Controls.Button {
             text: button.iconName
             iconSize: 18
             color: button.iconColor
+
+            Behavior on color {
+                enabled: button.animateState && !Appearance.reducedMotion
+                ColorAnimation { duration: Math.round(130 * Appearance.motionScale) }
+            }
         }
 
         StyledText {

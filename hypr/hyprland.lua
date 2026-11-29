@@ -506,6 +506,7 @@ hl.layer_rule({["ignore_alpha"] = 1, ["match"] = {["namespace"] = "quickshell:me
 hl.layer_rule({["animation"] = "slide", ["match"] = {["namespace"] = "quickshell:reloadPopup"}, ["name"] = "nyvorel-58"})
 -- hyprland/rules.conf:158
 hl.layer_rule({["no_anim"] = true, ["match"] = {["namespace"] = "quickshell:regionSelector"}, ["name"] = "nyvorel-59"})
+hl.layer_rule({ name = "nyvorel-recording-controls-no-anim", match = { namespace = "^quickshell:recordingControls$" }, no_anim = true })
 -- hyprland/rules.conf:159
 hl.layer_rule({["no_anim"] = true, ["match"] = {["namespace"] = "quickshell:screenshot"}, ["name"] = "nyvorel-60"})
 -- hyprland/rules.conf:160
@@ -602,6 +603,9 @@ hl.bind("SUPER + V", hl.dsp.exec_cmd("qs -c nyvorel ipc call TEST_ALIVE || pkill
 hl.bind("SUPER + Period", hl.dsp.exec_cmd("qs -c nyvorel ipc call TEST_ALIVE || pkill fuzzel || ~/.config/hypr/hyprland/scripts/fuzzel-emoji.sh copy"), {["description"] = "Copy an emoji"})
 -- hyprland/keybinds.conf:47
 hl.bind("SUPER+SHIFT + S", hl.dsp.global("quickshell:regionScreenshot"), {["description"] = "Open screenshot and video controls"})
+-- Keep the current app focused and pass the dismissing click through to it.
+hl.bind("mouse:272", hl.dsp.global("quickshell:capturePreviewClick"), { non_consuming = true })
+hl.bind("mouse:273", hl.dsp.global("quickshell:capturePreviewClick"), { non_consuming = true })
 -- hyprland/keybinds.conf:48
 hl.bind("SUPER+SHIFT + S", hl.dsp.exec_cmd("qs -c nyvorel ipc call TEST_ALIVE || pidof slurp || hyprshot --freeze --mode region --silent --output-folder ~/Pictures/Screenshots"), {})
 -- hyprland/keybinds.conf:49
