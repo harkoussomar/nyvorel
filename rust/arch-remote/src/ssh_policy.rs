@@ -1,75 +1,142 @@
-//! Effective SSH policy with provenance-bound proof caching.
+//! Read-only SSH configuration evidence for a specific connection context.
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::{atomic_json, find_exe, home, now, process, read_json, sshd_effective};
+use crate::{atomic_json, home, now, process, read_json, ssh_config_tree, sshd_effective, Flock};
 
+const CONFIG: &str = "/etc/ssh/sshd_config";
 const DROPIN: &str = "/etc/ssh/sshd_config.d/99-remote.conf";
+const PROOF_MAX_AGE: f64 = 3600.0;
+const FAILURE_MAX_AGE: f64 = 90.0;
+const PROOF_VERSION: u8 = 2;
 
-fn file_signature(path: &Path) -> Value {
-    match fs::metadata(path) {
-        Ok(meta) => {
-            json!({"mtime_ns": meta.mtime() * 1_000_000_000 + meta.mtime_nsec(), "size": meta.len()})
+#[derive(Serialize)]
+struct ConnectionContext<'a> {
+    scope: &'static str,
+    user: &'a str,
+    source: IpAddr,
+    destination: IpAddr,
+    port: u16,
+    peer_name: &'a str,
+}
+
+impl<'a> ConnectionContext<'a> {
+    fn from_tailnet(user: &'a str, tailnet: &'a Value) -> Option<Self> {
+        if user.is_empty()
+            || !user
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        {
+            return None;
         }
-        Err(_) => Value::Null,
-    }
-}
-
-fn signatures(paths: &[&str]) -> Value {
-    let mut map = Map::new();
-    for path in paths {
-        map.insert((*path).into(), file_signature(Path::new(path)));
-    }
-    Value::Object(map)
-}
-
-fn runtime_signature() -> Value {
-    let service = if find_exe("systemctl").is_some() {
-        let result = process::run(Command::new("systemctl").args([
-            "show", "sshd.service", "--no-pager",
-            "--property=MainPID,ActiveEnterTimestampMonotonic,FragmentPath,LoadState,ActiveState",
-        ]), Duration::from_secs(4));
-        match result {
-            Ok(Some(output)) if output.status.success() => {
-                let mut values = Map::new();
-                for line in output.stdout.lines() {
-                    if let Some((key, value)) = line.split_once('=') {
-                        values.insert(key.into(), json!(value));
+        if tailnet["connected"] == true {
+            let phone = &tailnet["phone"];
+            for (key, ipv4) in [("ipv4", true), ("ipv6", false)] {
+                let destination = tailnet[key]
+                    .as_str()
+                    .and_then(|ip| ip.parse::<IpAddr>().ok());
+                let source = phone["addresses"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|ip| ip.as_str()?.parse::<IpAddr>().ok())
+                    .find(|ip| ip.is_ipv4() == ipv4 && !ip.is_unspecified() && !ip.is_loopback());
+                if let (Some(source), Some(destination)) = (source, destination) {
+                    if destination.is_ipv4() == ipv4
+                        && !destination.is_unspecified()
+                        && !destination.is_loopback()
+                    {
+                        return Some(Self {
+                            scope: "tailnet-phone",
+                            user,
+                            source,
+                            destination,
+                            port: 22,
+                            peer_name: phone["hostname"].as_str().unwrap_or(""),
+                        });
                     }
                 }
-                if values.is_empty() {
-                    json!({"available": false})
-                } else {
-                    Value::Object(values)
-                }
             }
-            _ => json!({"available": false}),
         }
-    } else {
-        json!({"available": false})
-    };
-    json!({"config": signatures(&["/etc/ssh/sshd_config", DROPIN]),
-        "binary": signatures(&["/usr/bin/sshd"]), "service": service})
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        Some(Self {
+            scope: "loopback",
+            user,
+            source: loopback,
+            destination: loopback,
+            port: 22,
+            peer_name: "",
+        })
+    }
+
+    fn argument(&self) -> String {
+        format!(
+            "user={},host={},addr={},laddr={},lport={}",
+            self.user, self.source, self.source, self.destination, self.port
+        )
+    }
+}
+
+fn trusted_binary(paths: &[&'static str]) -> &'static str {
+    paths
+        .iter()
+        .copied()
+        .find(|path| {
+            fs::metadata(path).is_ok_and(|meta| {
+                meta.is_file()
+                    && meta.uid() == 0
+                    && meta.mode() & 0o022 == 0
+                    && meta.mode() & 0o111 != 0
+            })
+        })
+        .unwrap_or("")
+}
+
+fn runtime_signature(binary: &str, context: &ConnectionContext) -> Option<Value> {
+    let tree = ssh_config_tree::fingerprint(Path::new(CONFIG), Path::new("/etc/ssh"))?;
+    let metadata = fs::metadata(binary).ok()?;
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let output = process::run(Command::new("systemctl").args([
+        "show", "sshd.service", "--no-pager",
+        "--property=MainPID,ActiveEnterTimestampMonotonic,ExecMainStartTimestampMonotonic,FragmentPath,DropInPaths,ExecStart,LoadState,ActiveState",
+    ]), Duration::from_secs(4)).ok().flatten()?;
+    if !output.status.success() || !output.stdout.lines().any(|line| line == "LoadState=loaded") {
+        return None;
+    }
+    let identity = (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    );
+    // Store no systemd command-line data in the proof cache.
+    use std::hash::{Hash, Hasher};
+    let mut service = std::collections::hash_map::DefaultHasher::new();
+    output.stdout.hash(&mut service);
+    Some(
+        json!({"tree": tree, "binary": identity, "boot": boot.trim(),
+        "service": service.finish(), "context": context}),
+    )
 }
 
 fn parse_config(path: &Path) -> Map<String, Value> {
     let mut values = Map::new();
     if let Ok(content) = fs::read_to_string(path) {
         for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
-                continue;
-            }
-            let pair = line.split_once('=').or_else(|| {
-                line.find(char::is_whitespace)
-                    .map(|i| (&line[..i], &line[i..]))
-            });
-            if let Some((key, value)) = pair {
-                values.insert(key.trim().to_lowercase(), json!(value.trim()));
+            let line = line.split('#').next().unwrap_or("").trim();
+            let boundary = line.find(|ch: char| ch.is_whitespace() || ch == '=');
+            if let Some(index) = boundary {
+                let value = line[index..].trim_start();
+                let value = value.strip_prefix('=').unwrap_or(value).trim();
+                values.insert(line[..index].to_ascii_lowercase(), json!(value));
             }
         }
     }
@@ -77,12 +144,8 @@ fn parse_config(path: &Path) -> Map<String, Value> {
 }
 
 fn view(values: &Value) -> Value {
-    let get = |key: &str, default: &str| {
-        values
-            .get(key)
-            .and_then(Value::as_str)
-            .unwrap_or(default)
-            .to_string()
+    let get = |key: &str, default: &'static str| {
+        values.get(key).and_then(Value::as_str).unwrap_or(default)
     };
     json!({"permit_root_login": get("permitrootlogin", "unknown"),
         "pubkey_authentication": get("pubkeyauthentication", "unknown"),
@@ -91,103 +154,204 @@ fn view(values: &Value) -> Value {
         "allow_users": get("allowusers", "")})
 }
 
+fn key_only(values: &Value) -> bool {
+    if values["pubkeyauthentication"] != "yes"
+        || values["passwordauthentication"] != "no"
+        || values["kbdinteractiveauthentication"] != "no"
+    {
+        return false;
+    }
+    match values["authenticationmethods"].as_str() {
+        Some("any") => {
+            values["hostbasedauthentication"] == "no" && values["gssapiauthentication"] != "yes"
+        }
+        Some(methods) if !methods.is_empty() => methods
+            .split_whitespace()
+            .all(|list| list.split(',').all(|method| method == "publickey")),
+        _ => false,
+    }
+}
+
 fn cache_path() -> PathBuf {
     home().join(".cache/nyvorel/arch-remote/ssh-effective.json")
 }
 
-fn valid_cache() -> Option<Value> {
-    let payload = read_json(&cache_path())?;
-    if payload["signature"] != runtime_signature() {
-        return None;
+fn authorized_key_configured(path: &Path) -> bool {
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|meta| {
+        meta.is_file() && meta.uid() == unsafe { libc::getuid() } && meta.mode() & 0o022 == 0
+    }) {
+        return false;
     }
-    let checked = payload["checked_at"].as_f64().unwrap_or(0.0);
-    if now() - checked > 86400.0 || checked <= 0.0 || !payload["values"].is_object() {
+    let mut text = String::new();
+    file.take(1 << 20).read_to_string(&mut text).is_ok()
+        && text.lines().any(|line| {
+            let line = line.trim_start();
+            if line.is_empty() || line.starts_with('#') {
+                return false;
+            }
+            let mut words = line.split_ascii_whitespace();
+            words
+                .find(|word| {
+                    word.starts_with("ssh-")
+                        || word.starts_with("ecdsa-")
+                        || word.starts_with("sk-")
+                })
+                .is_some()
+                && words.next().is_some_and(|blob| {
+                    blob.len() >= 16
+                        && blob
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"+/=".contains(&byte))
+                })
+        })
+}
+
+fn read_cache(payload: Value, signature: &Value, checked_now: f64) -> Option<Value> {
+    let checked = payload["checked_at"].as_f64()?;
+    let max_age = if payload["proof"]["ok"] == true {
+        PROOF_MAX_AGE
+    } else {
+        FAILURE_MAX_AGE
+    };
+    if payload["version"] != PROOF_VERSION
+        || &payload["signature"] != signature
+        || !(0.0..=max_age).contains(&(checked_now - checked))
+        || !payload["proof"]["ok"].is_boolean()
+    {
         return None;
     }
     Some(payload)
 }
 
-fn save_cache(values: &Value, source: &str) -> bool {
+fn proof(binary: &str, pkexec: &str, context: &ConnectionContext, privileged: bool) -> Value {
+    let mut attempt = sshd_effective::evaluate(binary, pkexec, &context.argument(), privileged);
+    if let Some(values) = attempt["values"].as_object_mut() {
+        values.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "permitrootlogin"
+                    | "pubkeyauthentication"
+                    | "passwordauthentication"
+                    | "kbdinteractiveauthentication"
+                    | "allowusers"
+                    | "authenticationmethods"
+                    | "hostbasedauthentication"
+                    | "gssapiauthentication"
+                    | "usedns"
+            )
+        });
+    }
+    attempt
+}
+
+fn save_cache(signature: &Value, checked: f64, proof: &Value) -> bool {
     let path = cache_path();
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let Ok(_lock) = Flock::acquire(&parent.join("ssh-proof.lock")) else {
+        return false;
+    };
+    let previous = read_json(&path).and_then(|cached| read_cache(cached, signature, now()));
+    if previous.is_some_and(|cached| {
+        cached["checked_at"].as_f64().unwrap_or_default() > checked
+            || (cached["proof"]["ok"] == true && proof["ok"] != true)
+    }) {
+        return true;
+    }
     atomic_json(
         &path,
-        &json!({"checked_at": now(), "signature": runtime_signature(),
-        "values": values, "source": source}),
+        &json!({"version": PROOF_VERSION, "checked_at": checked,
+        "signature": signature, "proof": proof}),
     )
     .is_ok()
 }
 
-pub fn prove(privileged: bool) -> Value {
-    let binary = if Path::new("/usr/bin/sshd").is_file() {
-        "/usr/bin/sshd".to_string()
-    } else {
-        find_exe("sshd")
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    };
-    let pkexec = if privileged {
-        find_exe("pkexec")
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let user = std::env::var("USER")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            home()
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        });
-    sshd_effective::run(&binary, &pkexec, &user, privileged)
+fn proof_error(attempt: &Value) -> &str {
+    attempt["error"]
+        .as_str()
+        .filter(|message| !message.is_empty())
+        .or_else(|| attempt["message"].as_str())
+        .unwrap_or("SSH check could not be completed.")
 }
 
-pub fn verify() -> Value {
-    let mut attempt = prove(false);
-    if attempt["ok"] != true {
-        attempt = prove(true);
+pub fn verify(tailnet: &Value, user: &str) -> Value {
+    let Some(context) = ConnectionContext::from_tailnet(user, tailnet) else {
+        return json!({"error": true, "message": "Could not identify the local account for SSH verification."});
+    };
+    let binary = trusted_binary(&["/usr/bin/sshd", "/usr/sbin/sshd"]);
+    let pkexec = trusted_binary(&["/usr/bin/pkexec"]);
+    let signature = runtime_signature(binary, &context);
+    let mut attempt = proof(binary, pkexec, &context, false);
+    if attempt["ok"] != true && !binary.is_empty() && !pkexec.is_empty() {
+        attempt = proof(binary, pkexec, &context, true);
     }
     if attempt["ok"] != true {
-        let message = attempt["error"].as_str().unwrap_or("SSH proof failed");
         return json!({"error": true, "ok": false,
-            "message": format!("Could not verify effective SSH configuration: {message}")});
+            "message": format!("Could not check SSH configuration. {}", proof_error(&attempt))});
     }
-    let source = attempt["source"].as_str().unwrap_or("");
-    if !save_cache(&attempt["values"], source) {
-        return json!({"error": true, "ok": false, "message": "Could not persist SSH verification."});
+    if let Some(signature) =
+        signature.filter(|value| runtime_signature(binary, &context).as_ref() == Some(value))
+    {
+        let saved = save_cache(&signature, now(), &attempt);
+        if saved {
+            return json!({"ok": true, "message": if context.scope == "tailnet-phone" {
+                "Checked SSH configuration for the selected phone’s tailnet address."
+            } else {
+                "Checked SSH configuration for a connection from this computer."
+            }, "scope": context.scope});
+        }
     }
-    json!({"ok": true, "message": "Effective SSH configuration verified with sshd -T", "source": source})
+    json!({"error": true, "message": "SSH configuration was read, but Arch Remote could not confirm that the inputs stayed the same. Try again."})
 }
 
-pub fn run() -> Value {
+pub fn run(tailnet: &Value, user: &str) -> Value {
     let configured = Value::Object(parse_config(Path::new(DROPIN)));
-    let attempt = prove(false);
-    let mut effective = json!({});
-    let mut verified = false;
-    let source: String;
-    let mut checked = 0.0;
-    let error = attempt["error"].as_str().unwrap_or("").to_string();
-    if attempt["ok"] == true {
-        effective = attempt["values"].clone();
-        verified = true;
-        source = attempt["source"].as_str().unwrap_or("").to_string();
-        checked = now();
-        let _ = save_cache(&effective, &source);
-    } else if let Some(cached) = valid_cache() {
-        effective = cached["values"].clone();
-        verified = true;
-        source = format!(
-            "{} (cached; SSH config/runtime provenance unchanged)",
-            cached["source"].as_str().unwrap_or("cached sshd -T")
-        );
-        checked = cached["checked_at"].as_f64().unwrap_or(0.0);
+    let context = ConnectionContext::from_tailnet(user, tailnet);
+    let binary = trusted_binary(&["/usr/bin/sshd", "/usr/sbin/sshd"]);
+    let pkexec = trusted_binary(&["/usr/bin/pkexec"]);
+    let signature = context
+        .as_ref()
+        .and_then(|context| runtime_signature(binary, context));
+    let cached = signature
+        .as_ref()
+        .and_then(|signature| read_cache(read_json(&cache_path())?, signature, now()));
+    let checked;
+    let attempt;
+    if let Some(cache) = cached {
+        checked = cache["checked_at"].as_f64().unwrap_or_default();
+        attempt = cache["proof"].clone();
     } else {
-        source = "hardened SSH drop-in (configured state only)".into();
+        let mut fresh = context
+            .as_ref()
+            .map(|context| proof(binary, pkexec, context, false))
+            .unwrap_or_else(
+                || json!({"ok": false, "error": "Could not identify the local SSH account."}),
+            );
+        checked = now();
+        if let Some(context) = context.as_ref() {
+            let after = runtime_signature(binary, context);
+            if signature != after && fresh["ok"] == true {
+                fresh = json!({"ok": false, "error": "SSH configuration changed during the check. Try again."});
+            } else if let Some(signature) = signature.as_ref() {
+                save_cache(signature, checked, &fresh);
+            }
+        }
+        attempt = fresh;
     }
+    let verified = attempt["ok"] == true;
+    let effective_view = view(&attempt["values"]);
     let configured_view = view(&configured);
-    let effective_view = view(&effective);
     let selected = if verified {
         &effective_view
     } else {
@@ -197,20 +361,64 @@ pub fn run() -> Value {
     let mode = fs::metadata(&authorized)
         .map(|meta| format!("0o{:o}", meta.permissions().mode() & 0o7777))
         .unwrap_or_default();
-    let text = |key: &str| selected[key].as_str().unwrap_or("").to_string();
-    let pubkey = text("pubkey_authentication");
-    let password = text("password_authentication");
-    let root = text("permit_root_login");
-    let keyboard = text("kbd_interactive_authentication");
-    let key_only = pubkey.eq_ignore_ascii_case("yes") && password.eq_ignore_ascii_case("no");
-    let root_disabled = root.eq_ignore_ascii_case("no");
-    let secure = verified && key_only && root_disabled && keyboard.eq_ignore_ascii_case("no");
-    json!({"source": source, "effective_verified": verified, "effective_error": error,
-        "effective_checked_at": checked, "verification_available": find_exe("pkexec").is_some() || attempt["ok"] == true,
-        "configured": configured_view, "effective": effective_view, "dropin_path": DROPIN,
-        "dropin_exists": Path::new(DROPIN).is_file(), "permit_root_login": root,
-        "pubkey_authentication": pubkey, "password_authentication": password,
-        "kbd_interactive_authentication": keyboard, "allow_users": text("allow_users"),
+    let root_disabled = selected["permit_root_login"] == "no";
+    let key_only = verified && key_only(&attempt["values"]);
+    let intended_account = selected["allow_users"]
+        .as_str()
+        .is_some_and(|users| users.split_whitespace().eq([user]));
+    let secure = verified && key_only && root_disabled && intended_account;
+    let source = if verified {
+        attempt["source"].as_str().unwrap_or("sshd -T")
+    } else {
+        "hardened SSH drop-in (configured state only)"
+    };
+    json!({"source": source, "effective_verified": verified, "effective_error": if verified { "" } else { proof_error(&attempt) },
+        "effective_checked_at": if verified { checked } else { 0.0 }, "verification_available": !binary.is_empty() && (!pkexec.is_empty() || verified),
+        "configuration_context": context, "configured": configured_view, "effective": effective_view, "dropin_path": DROPIN,
+        "dropin_exists": Path::new(DROPIN).is_file(), "permit_root_login": selected["permit_root_login"],
+        "pubkey_authentication": selected["pubkey_authentication"], "password_authentication": selected["password_authentication"],
+        "kbd_interactive_authentication": selected["kbd_interactive_authentication"], "allow_users": selected["allow_users"],
         "authorized_keys_exists": authorized.is_file(), "authorized_keys_mode": mode,
+        "authorized_key_configured": authorized_key_configured(&authorized),
         "key_only": key_only, "root_disabled": root_disabled, "secure": secure})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_phone_sets_both_connection_addresses() {
+        let tailnet = json!({"connected": true, "ipv4": "100.64.0.2",
+            "phone": {"hostname": "Phone", "addresses": ["fd7a:115c:a1e0::2", "100.64.0.3"]}});
+        let context = ConnectionContext::from_tailnet("test", &tailnet).unwrap();
+        assert_eq!(context.scope, "tailnet-phone");
+        assert_eq!(
+            context.argument(),
+            "user=test,host=100.64.0.3,addr=100.64.0.3,laddr=100.64.0.2,lport=22"
+        );
+        assert!(ConnectionContext::from_tailnet("bad,user=root", &tailnet).is_none());
+    }
+
+    #[test]
+    fn cache_rejects_changed_context_expired_proof_and_future_date() {
+        let signature = json!({"tree": 1, "context": "first"});
+        let cache = json!({"version": PROOF_VERSION, "signature": signature, "checked_at": 120.0,
+            "proof": {"ok": true}});
+        assert!(read_cache(cache.clone(), &signature, 120.0).is_some());
+        assert!(read_cache(cache.clone(), &signature, 119.0).is_none());
+        assert!(read_cache(cache.clone(), &signature, 121.0 + PROOF_MAX_AGE).is_none());
+        assert!(read_cache(cache, &json!({"tree": 1, "context": "second"}), 120.0).is_none());
+    }
+
+    #[test]
+    fn password_disabled_alone_is_insufficient_for_key_only() {
+        let mut options = json!({"pubkeyauthentication":"yes", "passwordauthentication":"no",
+            "kbdinteractiveauthentication":"no", "authenticationmethods":"any", "hostbasedauthentication":"yes"});
+        assert!(!key_only(&options));
+        options["hostbasedauthentication"] = json!("no");
+        assert!(key_only(&options));
+        options["authenticationmethods"] = json!("publickey,password");
+        assert!(!key_only(&options));
+    }
 }

@@ -1,6 +1,7 @@
 use nyvorel_backup_recovery::{actions, root_common::Paths};
 use serde_json::{json, Value};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 // Exercise the root action entry point with a deliberately absent disk. No
@@ -14,6 +15,16 @@ fn missing_disk_blocks_all_disk_mutating_actions() {
     let _ = fs::remove_dir_all(&root);
     let config_dir = root.join("etc/backup-recovery");
     fs::create_dir_all(&config_dir).unwrap();
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let systemctl = bin.join("systemctl");
+    fs::write(&systemctl, "#!/bin/sh\nprintf 'LoadState=loaded\\nActiveState=inactive\\nJob=\\n'\n").unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let original_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&original_path)),
+    ).unwrap();
+    std::env::set_var("PATH", path);
     let mountpoint = root.join("unmounted-backup-disk");
     fs::create_dir_all(&mountpoint).unwrap();
     let config = json!({
@@ -48,6 +59,7 @@ fn missing_disk_blocks_all_disk_mutating_actions() {
         assert_eq!(state["action"], action);
     }
     assert!(!PathBuf::from(&config["restic_repo"].as_str().unwrap()).exists());
+    std::env::set_var("PATH", original_path);
     std::env::remove_var("NYVOREL_BACKUP_TEST_ROOT");
     fs::remove_dir_all(root).unwrap();
 }

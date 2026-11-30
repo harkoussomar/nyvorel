@@ -1,5 +1,6 @@
 import qs
 import qs.modules.common
+import qs.modules.common.functions
 import qs.modules.common.widgets
 import QtQuick
 import QtQuick.Controls
@@ -10,6 +11,9 @@ import Quickshell.Io
 Item {
     id: root
     signal closeRequested()
+
+    readonly property color popupSurface: ColorUtils.applyAlpha(Appearance.colors.colLayer1Base, 1)
+    readonly property color popupRaisedSurface: ColorUtils.applyAlpha(Appearance.colors.colLayer2Base, 1)
 
     property string fastHelperPath: Quickshell.shellPath("scripts/system/nyvorel-arch-remote")
     property string screenName: ""
@@ -23,6 +27,19 @@ Item {
     property bool modalShown: false
 
     property bool loading: false
+    property bool liveSnapshotReceived: false
+    property bool queuedRefresh: false
+    property bool queuedFullRefresh: false
+    property string refreshError: ""
+    readonly property bool snapshotCurrent: liveSnapshotReceived && !refreshError
+        && remoteState.generated_at > 0 && Math.abs(nowMs - remoteState.generated_at * 1000) < 75000
+    readonly property string setupStep: remoteState.setup?.next_step || ""
+    readonly property var phoneSelection: remoteState.tailscale.phone_selection || ({devices: []})
+    readonly property string shareStartBlocker: !remoteState.services.lan_share.loaded ? "LAN Share service is not configured."
+        : (remoteState.phone_guide.share.start_blocker || "")
+    readonly property bool hasOverviewActions: remoteState.services.lan_share.loaded
+        || remoteState.services.wayvnc.loaded || remoteState.phone_guide.ssh_command.length > 0
+        || remoteState.phone_guide.share.url.length > 0
     readonly property int expectedSchemaVersion: 2
     readonly property string expectedUiContract: "2.4.1"
     readonly property int expectedReferenceSchemaVersion: 1
@@ -43,9 +60,15 @@ Item {
     property string logSearch: ""
     property bool logFollow: false
     property bool logWrap: false
-    property string logText: "Choose a service to inspect recent logs."
+    property string logText: ""
+    property string logError: ""
+    property string displayedLogQuery: ""
     property var logKnownIssues: []
     property int logEntryCount: 0
+    readonly property var logArgs: [selectedLogService, logSeverity, logWindow, logSearch]
+    readonly property string logQuery: JSON.stringify(logArgs)
+    readonly property bool logResultCurrent: !logsLoading && displayedLogQuery === logQuery && logError.length === 0
+    readonly property bool listenerEvidenceAvailable: remoteState.exposure.listener_evidence?.available === true
     property bool showPassedChecks: false
     property bool detailOpen: false
     property string detailType: ""
@@ -259,13 +282,49 @@ Item {
         cachedSnapshotProc.running = true
     }
 
-    function refresh(full) {
-        if (snapshotProc.running) return
-        root.loading = !root.cachedStateLoaded
+    function refresh(full, queueIfBusy = false) {
+        if (snapshotProc.running) {
+            root.queuedRefresh = root.queuedRefresh || full === true || queueIfBusy
+            root.queuedFullRefresh = root.queuedFullRefresh || full === true
+            return
+        }
+        root.loading = true
+        snapshotProc.requestId++
         const command = [root.fastHelperPath, "snapshot"]
         if (full === true) command.push("--full")
         snapshotProc.command = command
         snapshotProc.running = true
+    }
+
+    function finishSnapshot(text, processFailed) {
+        root.loading = false
+        try {
+            const payload = JSON.parse(text)
+            if (payload.error)
+                root.refreshError = payload.message || "Could not refresh Arch Remote."
+            else if (processFailed || !root.snapshotContractAccepted(payload))
+                root.refreshError = root.contractError || "Arch Remote returned an incomplete snapshot."
+            else if (!Number.isFinite(payload.generated_at) || !Number.isInteger(payload.generation))
+                root.refreshError = "Arch Remote returned an invalid snapshot time."
+            else if (payload.generation >= root.remoteState.generation || !root.liveSnapshotReceived) {
+                root.remoteState = payload
+                root.liveSnapshotReceived = true
+                root.cachedStateLoaded = true
+                root.refreshError = ""
+                if ((!payload.services.lan_share.running || !payload.phone_guide?.share?.pairing_available)
+                    && (root.pairingState === "ready" || root.pairingState === "generating")) {
+                    root.clearPairing("none", "")
+                }
+            }
+        } catch (_) {
+            root.refreshError = "Could not read the latest Arch Remote state. Try refreshing."
+        }
+        if (root.queuedRefresh) {
+            const full = root.queuedFullRefresh
+            root.queuedRefresh = false
+            root.queuedFullRefresh = false
+            Qt.callLater(() => root.refresh(full, true))
+        }
     }
 
     function operationElapsedText() {
@@ -314,6 +373,12 @@ Item {
 
     function action(args) {
         if (!args || args.length === 0) return
+        if (!root.snapshotCurrent && ((args[0] === "service" && args[2] !== "stop")
+            || args[0] === "system-service" || args[0] === "select-phone" || args[0] === "confirm-phone-login")) {
+            root.toast("Refresh Arch Remote before making this change.", true)
+            root.refresh(true)
+            return
+        }
         const persistent = args[0] === "service"
             || args[0] === "system-service"
             || args[0] === "lockdown"
@@ -321,6 +386,7 @@ Item {
 
         if (!persistent) {
             if (actionProc.running) return
+            actionProc.kind = args[0]
             actionProc.command = [root.fastHelperPath].concat(args)
             actionProc.running = true
             return
@@ -350,9 +416,36 @@ Item {
     function requestLogs() {
         if (logsProc.running) return
         root.logsLoading = true
-        logsProc.command = [root.fastHelperPath, "logs", root.selectedLogService,
-                            root.logSeverity, root.logWindow, root.logSearch]
+        root.logError = ""
+        root.logText = ""
+        root.logKnownIssues = []
+        root.logEntryCount = 0
+        logsProc.queryKey = root.logQuery
+        logsProc.command = [root.fastHelperPath, "logs"].concat(root.logArgs)
         logsProc.running = true
+    }
+
+    function finishLogs(queryKey, output, processFailed) {
+        if (queryKey !== root.logQuery) {
+            Qt.callLater(root.requestLogs)
+            return
+        }
+        root.displayedLogQuery = queryKey
+        try {
+            const payload = JSON.parse(output)
+            if (payload.error) {
+                root.logError = payload.message || "Could not read this service’s journal."
+            } else if (processFailed || typeof payload.text !== "string" || !Number.isInteger(payload.entry_count) || payload.entry_count < 0) {
+                root.logError = "The log helper returned an incomplete response. Try again."
+            } else {
+                root.logText = payload.text
+                root.logKnownIssues = payload.known_issue_objects || []
+                root.logEntryCount = payload.entry_count
+            }
+        } catch (_) {
+            root.logError = "Could not read a response from the log helper. Try again."
+        }
+        root.logsLoading = false
     }
 
     function requestReference() {
@@ -367,8 +460,7 @@ Item {
         root.referenceContext = String(query || "")
         root.referenceQuery = String(query || "")
         root.referenceOpen = true
-        if (!root.referenceData.sections || root.referenceData.sections.length === 0)
-            root.requestReference()
+        root.requestReference()
     }
 
     function referenceEntryMatches(entry, query) {
@@ -444,8 +536,8 @@ Item {
     }
 
     function exportLogs() {
-        root.action(["export-logs", root.selectedLogService,
-                     root.logSeverity, root.logWindow, root.logSearch])
+        if (!root.logResultCurrent || root.logEntryCount === 0) return
+        root.action(["export-logs"].concat(root.logArgs))
     }
 
     function copyText(value) {
@@ -483,6 +575,11 @@ Item {
 
     function generatePairing() {
         if (pairingProc.running || root.pairingBusy || root.actionRunning) return
+        if (!root.snapshotCurrent) {
+            root.toast("Refresh Arch Remote before generating a pairing code.", true)
+            root.refresh(true)
+            return
+        }
         const share = root.remoteState.phone_guide.share
         if (!share.pairing_available) {
             root.toast(share.pairing_reason || "Private Share is not ready for pairing", true)
@@ -558,6 +655,10 @@ Item {
             if (root.serviceTransitionAction === "stop") return "Stopping…"
             if (root.serviceTransitionAction === "restart") return "Restarting…"
         }
+        if (service.active_state === "failed") return "Failed"
+        if (service.active_state === "activating") return "Starting"
+        if (service.active_state === "deactivating") return "Stopping"
+        if (service.active_state === "unknown") return "Status unavailable"
         if (service.running && service.ready) return "Ready"
         if (service.running && !service.ready) return "Running · not ready"
         if (service.expected_state === "on-demand") return "Expected off"
@@ -565,10 +666,86 @@ Item {
     }
 
     function serviceTone(service) {
+        if (!service.loaded || service.active_state === "unknown") return "neutral"
+        if (service.active_state === "failed") return "danger"
         if (service.running && service.ready) return "active"
         if (service.running && !service.ready) return "danger"
         if (!service.running && service.expected_state === "on-demand") return "neutral"
         return "danger"
+    }
+
+    function isPhoneSetupStep(step) {
+        return ["add-phone", "choose-phone", "test-phone"].includes(step)
+    }
+
+    function setupDetails(step) {
+        switch (step) {
+        case "install-tailscale":
+            return {title:"Install Tailscale", description:"Tailscale connects this computer and your phone over a private network. Install it on Arch, then refresh here.",
+                action:"Copy install command", command:"sudo pacman -S tailscale"}
+        case "start-tailscale":
+            return {title:"Start Tailscale", description:"Start the installed service so this computer can join your private network.",
+                action:"Start Tailscale"}
+        case "connect-tailscale":
+            return {title:"Connect this computer", description:"Run the command in a terminal and follow the sign-in link. Then refresh Arch Remote.",
+                action:"Copy sign-in command", command:"sudo tailscale up"}
+        case "approve-tailscale":
+            return {title:"Approve this computer", description:"A tailnet administrator needs to approve this computer. Refresh Arch Remote once it is approved.",
+                action:"Open approval guide", url:"https://tailscale.com/docs/features/access-control/device-management/device-approval"}
+        case "check-tailscale":
+            return {title:"Check Tailscale", description:"Arch Remote could not confirm a tailnet connection. Check the service and sign-in status.",
+                action:"View Tailscale logs"}
+        case "install-ssh":
+            return {title:"Install OpenSSH", description:"OpenSSH provides terminal and file access. Install the server package, then add your phone’s public key.",
+                action:"Copy install command", command:"sudo pacman -S openssh"}
+        case "configure-ssh":
+            return {title:"Add a public key", description:"Create a key in your phone’s SSH app. Add its public key to ~/.ssh/authorized_keys on this computer and keep the private key on your phone.",
+                action:"Open OpenSSH guide", url:"https://wiki.archlinux.org/title/OpenSSH#Protection"}
+        case "start-ssh":
+            return {title:"Start SSH recovery", description:"Review your key-only SSH configuration locally before starting sshd. Once it is running, refresh to verify the connection settings.",
+                action:"Open OpenSSH guide", url:"https://wiki.archlinux.org/title/OpenSSH#Server"}
+        case "verify-ssh":
+            return {title:"Check SSH configuration", description:"Check the key-only settings OpenSSH would use for the selected phone, or for this computer if a phone has not been selected.",
+                action:"Verify SSH"}
+        case "repair-ssh":
+            return {title:"Review SSH recovery", description:"Arch Remote found a mismatch in the expected SSH policy or listener. Check the evidence before testing a connection.",
+                action:"Open Security"}
+        case "add-phone":
+            return {title:"Add your phone", description:"Install Tailscale on your phone and sign in to the same tailnet. Return here after the phone appears.",
+                action:"Open Tailscale downloads", url:"https://tailscale.com/download"}
+        case "choose-phone":
+            return {title:"Choose your phone", description:"Choose the device you want to check. Arch Remote uses its Tailscale address when it looks for a successful SSH sign-in.",
+                action:"Choose a phone"}
+        case "test-phone":
+            return {title:"Try SSH from your phone", description:root.remoteState.phone_guide.readiness.ssh.journal_readable
+                ? "Run this command on your phone, then check for a successful sign-in."
+                : "Run this command on your phone. Compare the host fingerprint at first connection, then confirm here once you sign in.",
+                action:"Check for sign-in"}
+        default:
+            return {title:"", description:"", action:""}
+        }
+    }
+
+    function performSetupAction(step, inPhone) {
+        const details = root.setupDetails(step)
+        if (root.isPhoneSetupStep(step) && !inPhone) {
+            root.switchPage(4)
+        } else if (details.command) {
+            root.copyText(details.command)
+        } else if (details.url) {
+            root.openUrl(details.url)
+        } else if (step === "start-tailscale") {
+            root.action(["system-service", "tailscaled", "start"])
+        } else if (step === "check-tailscale") {
+            root.selectedLogService = "tailscaled"
+            root.switchPage(5)
+        } else if (step === "verify-ssh") {
+            root.action(["verify-ssh-effective"])
+        } else if (step === "repair-ssh") {
+            root.switchPage(2)
+        } else if (step === "test-phone") {
+            root.refresh(true)
+        }
     }
 
 
@@ -589,10 +766,14 @@ Item {
     }
 
     function globalHealthLabel() {
+        if (root.refreshError) return "Refresh failed"
+        if (!root.liveSnapshotReceived) return root.cachedStateLoaded ? "Cached" : "Checking"
+        if (!root.snapshotCurrent) return "Out of date"
         return root.remoteState.health.label || root.cap(root.remoteState.health.status)
     }
 
     function globalHealthState() {
+        if (!root.snapshotCurrent) return "neutral"
         if (root.remoteState.health.status === "critical") return "danger"
         if (root.remoteState.health.status === "healthy") return "active"
         return "neutral"
@@ -679,7 +860,7 @@ Item {
             onStreamFinished: {
                 try {
                     const payload = JSON.parse(this.text)
-                    if (!payload.error
+                    if (!root.liveSnapshotReceived && !payload.error
                         && root.snapshotContractAccepted(payload)
                         && Number(payload.generation || 0) >= Number(root.remoteState.generation || 0)) {
                         root.remoteState = payload
@@ -694,43 +875,29 @@ Item {
 
     Process {
         id: snapshotProc
-        stdout: StdioCollector {
-            onStreamFinished: {
-                root.loading = false
-                try {
-                    const payload = JSON.parse(this.text)
-                    if (payload.error) {
-                        root.toast(payload.message || "Refresh failed", true)
-                    } else if (!root.snapshotContractAccepted(payload)) {
-                        return
-                    } else {
-                        root.remoteState = payload
-                        root.cachedStateLoaded = true
-                        const share = payload.phone_guide && payload.phone_guide.share
-                            ? payload.phone_guide.share
-                            : null
-                        if ((!payload.services.lan_share.running
-                             || !share
-                             || !share.pairing_available)
-                            && (root.pairingState === "ready"
-                                || root.pairingState === "generating")) {
-                            root.clearPairing("none", "")
-                        }
-                    }
-                } catch (e) {
-                    root.toast(`Remote state parse failed: ${e}`, true)
-                }
-            }
+        property int requestId: 0
+        stdout: StdioCollector { id: snapshotOutput }
+        onExited: (code, status) => root.finishSnapshot(snapshotOutput.text, code !== 0 || status !== 0)
+        onRunningChanged: {
+            if (running) return
+            const stoppedRequest = requestId
+            Qt.callLater(() => {
+                if (!running && root.loading && requestId === stoppedRequest)
+                    root.finishSnapshot("", true)
+            })
         }
     }
 
     Process {
         id: actionProc
+        property string kind: ""
         stdout: StdioCollector {
             onStreamFinished: {
                 try {
                     const payload = JSON.parse(this.text)
                     root.toast(payload.message || (payload.error ? "Action failed" : "Action complete"), payload.error === true)
+                    if (actionProc.kind === "select-phone" || actionProc.kind === "confirm-phone-login")
+                        Qt.callLater(() => root.refresh(false, true))
                 } catch (e) {
                     root.toast(`Action response failed: ${e}`, true)
                 }
@@ -853,26 +1020,23 @@ Item {
 
     Process {
         id: logsProc
-        stdout: StdioCollector {
-            onStreamFinished: {
-                root.logsLoading = false
-                try {
-                    const payload = JSON.parse(this.text)
-                    if (payload.error) {
-                        root.logText = payload.message || "Log request failed"
-                        root.logKnownIssues = []
-                        root.logEntryCount = 0
-                    } else {
-                        root.logText = payload.text || "No recent log entries."
-                        root.logKnownIssues = payload.known_issue_objects || []
-                        root.logEntryCount = payload.entry_count || 0
-                    }
-                } catch (e) {
-                    root.logText = `Could not parse logs: ${e}`
-                    root.logKnownIssues = []
-                    root.logEntryCount = 0
+        property string queryKey: ""
+        stdout: StdioCollector { id: logsOutput }
+        onExited: (code, status) => {
+            const finishedQuery = queryKey
+            queryKey = ""
+            root.finishLogs(finishedQuery, logsOutput.text, code !== 0 || status !== 0)
+        }
+        onRunningChanged: {
+            if (running) return
+            const stoppedQuery = queryKey
+            Qt.callLater(() => {
+                // A failed launch can stop without emitting exited.
+                if (!running && stoppedQuery && queryKey === stoppedQuery) {
+                    queryKey = ""
+                    root.finishLogs(stoppedQuery, "", true)
                 }
-            }
+            })
         }
     }
 
@@ -914,7 +1078,7 @@ Item {
         running: root.activePage === 5 && root.logFollow && !root.logsLoading
         onTriggered: root.requestLogs()
     }
-    Timer { id: refreshAfterAction; interval: 450; repeat: false; onTriggered: root.refresh(false) }
+    Timer { id: refreshAfterAction; interval: 450; repeat: false; onTriggered: root.refresh(false, true) }
     Timer {
         id: modalOpenKickTimer
         interval: 16
@@ -1257,10 +1421,12 @@ Item {
         id: row
         property string label: ""
         property string value: ""
+        property bool wrapValue: false
         Layout.fillWidth: true
         spacing: 12
         StyledText {
-            Layout.preferredWidth: 126
+            Layout.preferredWidth: row.wrapValue ? 108 : 126
+            Layout.alignment: row.wrapValue ? Qt.AlignTop : Qt.AlignVCenter
             text: row.label
             color: Appearance.colors.colSubtext
             font.pixelSize: Appearance.font.pixelSize.small
@@ -1268,9 +1434,11 @@ Item {
         StyledText {
             Layout.fillWidth: true
             text: row.value
+            textFormat: Text.PlainText
             color: Appearance.colors.colOnLayer1
             font.pixelSize: Appearance.font.pixelSize.small
-            elide: Text.ElideMiddle
+            wrapMode: row.wrapValue ? Text.Wrap : Text.NoWrap
+            elide: row.wrapValue ? Text.ElideNone : Text.ElideMiddle
             horizontalAlignment: Text.AlignLeft
         }
     }
@@ -1352,15 +1520,15 @@ Item {
                 Layout.fillWidth: true
                 spacing: 6
                 SmallButton {
-                    visible: card.controllable && !card.service.running && card.canStart
+                    visible: card.controllable && card.service.loaded && ["inactive", "failed"].includes(card.service.active_state) && card.canStart
                     iconName: "play_arrow"
                     label: "Start"
                     emphasized: true
-                    enabled: !root.actionRunning
+                    enabled: root.snapshotCurrent && !root.actionRunning
                     onClicked: card.requested("start")
                 }
                 StyledText {
-                    visible: card.controllable && !card.service.running && !card.canStart
+                    visible: card.controllable && !card.service.running && !card.canStart && card.startUnavailableReason.length > 0
                     Layout.fillWidth: true
                     text: card.startUnavailableReason
                     color: Appearance.colors.colSubtext
@@ -1371,7 +1539,7 @@ Item {
                     visible: card.controllable && card.service.running && card.allowRestart
                     iconName: "restart_alt"
                     label: "Restart"
-                    enabled: !root.actionRunning
+                    enabled: root.snapshotCurrent && !root.actionRunning
                     onClicked: card.requested("restart")
                 }
                 SmallButton {
@@ -1397,6 +1565,88 @@ Item {
                         root.switchPage(5)
                         Qt.callLater(() => root.requestLogs())
                     }
+                }
+            }
+        }
+    }
+
+    component SetupPrompt: Rectangle {
+        id: prompt
+        property bool inPhone: false
+        readonly property string step: root.setupStep
+        readonly property var details: root.setupDetails(step)
+        visible: step.length > 0 && step !== "ready" && !(inPhone && step === "choose-phone")
+        Layout.fillWidth: true
+        implicitHeight: promptContent.implicitHeight + 24
+        radius: Appearance.radius.card
+        color: Appearance.colors.colLayer1Base
+        border.width: 1
+        border.color: Appearance.colors.colLayer0Border
+
+        ColumnLayout {
+            id: promptContent
+            anchors.fill: parent
+            anchors.margins: 12
+            spacing: 8
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                MaterialSymbol { text: prompt.inPhone ? "smartphone" : "assistant_direction"; iconSize: 19; color: Appearance.colors.colPrimary }
+                StyledText {
+                    Layout.fillWidth: true
+                    text: prompt.details.title
+                    color: Appearance.colors.colOnLayer1
+                    font.pixelSize: Appearance.font.pixelSize.normal
+                    font.weight: Font.DemiBold
+                    wrapMode: Text.Wrap
+                }
+            }
+            StyledText {
+                Layout.fillWidth: true
+                text: !prompt.inPhone && prompt.step === "test-phone"
+                    ? "Your phone is selected. Connect from it once to confirm SSH recovery works."
+                    : prompt.details.description
+                color: Appearance.colors.colSubtext
+                font.pixelSize: Appearance.font.pixelSize.small
+                wrapMode: Text.WordWrap
+            }
+            InfoRow {
+                visible: prompt.inPhone && prompt.step === "test-phone"
+                label: "Connect"
+                value: root.remoteState.phone_guide.ssh_command
+            }
+            InfoRow {
+                visible: prompt.inPhone && prompt.step === "test-phone"
+                label: "Host fingerprint"
+                value: root.remoteState.phone_guide.fingerprint?.fingerprint || "Unavailable"
+            }
+            RowLayout {
+                spacing: 6
+                SmallButton {
+                    visible: prompt.inPhone && prompt.step === "test-phone" && root.remoteState.phone_guide.ssh_command.length > 0
+                    iconName: "content_copy"
+                    label: "Copy SSH"
+                    enabled: root.snapshotCurrent
+                    onClicked: root.copyText(root.remoteState.phone_guide.ssh_command)
+                }
+                SmallButton {
+                    visible: prompt.details.action.length > 0 && !(prompt.inPhone
+                        && (prompt.step === "choose-phone" || (prompt.step === "test-phone" && !root.remoteState.phone_guide.readiness.ssh.journal_readable)))
+                    iconName: !prompt.inPhone && root.isPhoneSetupStep(prompt.step) ? "smartphone"
+                        : prompt.details.command ? "content_copy"
+                        : prompt.details.url ? "open_in_new"
+                        : prompt.step === "test-phone" ? "refresh" : "arrow_forward"
+                    label: !prompt.inPhone && root.isPhoneSetupStep(prompt.step) ? "Open Phone setup" : prompt.details.action
+                    emphasized: true
+                    enabled: !root.actionRunning && (prompt.step !== "verify-ssh" || root.remoteState.ssh.verification_available)
+                    onClicked: root.performSetupAction(prompt.step, prompt.inPhone)
+                }
+                SmallButton {
+                    visible: prompt.inPhone && prompt.step === "test-phone" && !!root.phoneSelection.selected_id
+                    iconName: "check"
+                    label: "I signed in"
+                    enabled: root.snapshotCurrent && !actionProc.running
+                    onClicked: root.action(["confirm-phone-login", root.phoneSelection.selected_id])
                 }
             }
         }
@@ -1733,8 +1983,11 @@ Item {
                     }
                     StyledText {
                         Layout.fillWidth: true
-                        text: root.loading ? `Refreshing snapshot #${root.remoteState.generation || 0}…`
-                             : `${root.remoteState.health.summary || "Private access & recovery"} · ${root.ageText(root.remoteState.generated_at)} · snapshot #${root.remoteState.generation || 0}`
+                        elide: Text.ElideRight
+                        text: root.refreshError || (!root.liveSnapshotReceived
+                            ? (root.cachedStateLoaded ? `Showing last snapshot · ${root.ageText(root.remoteState.generated_at)}` : "Checking this computer…")
+                            : root.loading ? "Refreshing remote status…"
+                            : `${root.remoteState.health.summary || "Private access & recovery"} · ${root.ageText(root.remoteState.generated_at)}`)
                         color: Appearance.colors.colSubtext
                         font.pixelSize: Appearance.font.pixelSize.smallest
                     }
@@ -1906,13 +2159,14 @@ Item {
         visible: root.lockConfirmOpen
         anchors.centerIn: modal
         width: Math.min(470, modal.width - 80)
-        implicitHeight: 286
+        implicitHeight: lockContent.implicitHeight + 36
         z: 90
         radius: Appearance.radius.modal
-        color: Appearance.colors.colLayer1Base
+        color: root.popupSurface
         border.width: 1
         border.color: Appearance.colors.colLayer0Border
         ColumnLayout {
+            id: lockContent
             anchors.fill: parent
             anchors.margins: 18
             spacing: 10
@@ -1925,15 +2179,15 @@ Item {
             }
             StyledText {
                 Layout.fillWidth: true
-                text: "LAN Share and WayVNC will be stopped and verified. SSH and Tailscale stay available for recovery."
+                text: "Stop LAN Share and WayVNC, then check that both ports are clear. Arch Remote also checks local SSH and Tailscale status."
                 color: Appearance.colors.colSubtext
                 font.pixelSize: Appearance.font.pixelSize.small
                 wrapMode: Text.WordWrap
             }
             Section { title: "Will stop"; iconName: "stop_circle" }
             StyledText { text: "✓ LAN Share\n✓ WayVNC Remote Desktop"; color: Appearance.colors.colOnLayer1; font.pixelSize: Appearance.font.pixelSize.small }
-            Section { title: "Recovery kept"; iconName: "verified_user" }
-            StyledText { text: "✓ Tailscale\n✓ SSH recovery"; color: Appearance.colors.colOnLayer1; font.pixelSize: Appearance.font.pixelSize.small }
+            Section { title: "Local recovery checks"; iconName: "verified_user" }
+            StyledText { text: "Tailscale connection\nSSH service"; color: Appearance.colors.colOnLayer1; font.pixelSize: Appearance.font.pixelSize.small }
             Item { Layout.fillHeight: true }
             RowLayout {
                 Layout.fillWidth: true
@@ -1957,10 +2211,10 @@ Item {
         anchors.top: modal.top
         anchors.right: modal.right
         anchors.bottom: modal.bottom
-        width: Math.min(620, modal.width * 0.60)
+        width: Math.min(620, modal.width, Math.max(430, modal.width * 0.60))
         z: 92
         radius: Appearance.radius.sidebar
-        color: Appearance.colors.colLayer1Base
+        color: root.popupSurface
         border.width: 1
         border.color: Appearance.colors.colLayer0Border
 
@@ -2042,7 +2296,7 @@ Item {
                 rightPadding: 12
             }
 
-            RowLayout {
+            Flow {
                 Layout.fillWidth: true
                 spacing: 6
                 Repeater {
@@ -2060,7 +2314,6 @@ Item {
                         onClicked: root.referenceQuery = modelData.query
                     }
                 }
-                Item { Layout.fillWidth: true }
                 SmallButton {
                     visible: root.referenceQuery.length > 0
                     iconName: "close"
@@ -2207,8 +2460,7 @@ Item {
                                             }
 
                                             Pill {
-                                                visible: modelData.current_state
-                                                    && String(modelData.current_state).length > 0
+                                                visible: String(modelData.current_state || "").length > 0
                                                 label: modelData.current_state || ""
                                                 state: root.referenceStateTone(modelData.current_state)
                                                 compact: true
@@ -2239,8 +2491,8 @@ Item {
                                         }
 
                                         Rectangle {
-                                            visible: (modelData.command && String(modelData.command).length > 0)
-                                                || (modelData.value && String(modelData.value).length > 0)
+                                            visible: String(modelData.command || "").length > 0
+                                                || String(modelData.value || "").length > 0
                                             Layout.fillWidth: true
                                             implicitHeight: Math.max(44, referenceValue.implicitHeight + 16)
                                             radius: Appearance.radius.control
@@ -2306,10 +2558,8 @@ Item {
                                             Item { Layout.fillWidth: true }
 
                                             SmallButton {
-                                                visible: modelData.action_args
-                                                    && modelData.action_args.length > 0
-                                                    && modelData.action_label
-                                                    && String(modelData.action_label).length > 0
+                                                visible: (modelData.action_args?.length || 0) > 0
+                                                    && String(modelData.action_label || "").length > 0
                                                 iconName: String(modelData.action_label || "").toLowerCase().indexOf("stop") >= 0
                                                     ? "stop"
                                                     : "play_arrow"
@@ -2336,10 +2586,10 @@ Item {
         anchors.top: modal.top
         anchors.right: modal.right
         anchors.bottom: modal.bottom
-        width: Math.min(410, modal.width * 0.43)
+        width: Math.min(480, modal.width, Math.max(360, modal.width * 0.50))
         z: 96
         radius: Appearance.radius.sidebar
-        color: Appearance.colors.colLayer1Base
+        color: root.popupSurface
         border.width: 1
         border.color: Appearance.colors.colLayer0Border
         ColumnLayout {
@@ -2363,46 +2613,76 @@ Item {
             }
             Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Appearance.colors.colLayer0Border }
             ScrollView {
+                id: detailScroll
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                clip: true
+                contentWidth: availableWidth
                 ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
                 ColumnLayout {
-                    width: parent.width
+                    width: detailScroll.availableWidth
                     spacing: 8
                     ColumnLayout {
                         visible: root.detailType === "check"
                         Layout.fillWidth: true
                         spacing: 7
-                        InfoRow { label: "Status"; value: root.detailItem.status || "unknown" }
-                        InfoRow { label: "Confidence"; value: root.detailItem.confidence || "unknown" }
-                        InfoRow { label: "Scope"; value: root.detailItem.verification_scope || "local" }
-                        InfoRow { label: "Expected"; value: root.detailItem.expected || "—" }
-                        InfoRow { label: "Detected"; value: root.detailItem.detected || "—" }
-                        InfoRow { label: "Source"; value: root.detailItem.source || "—" }
-                        StyledText { Layout.fillWidth: true; text: root.detailItem.explanation || ""; color: Appearance.colors.colOnLayer1; font.pixelSize: Appearance.font.pixelSize.small; wrapMode: Text.WordWrap }
-                        StyledText { Layout.fillWidth: true; text: `Remediation: ${root.detailItem.remediation || "None required"}`; color: Appearance.colors.colSubtext; font.pixelSize: Appearance.font.pixelSize.small; wrapMode: Text.WordWrap }
+                        StyledText {
+                            visible: text.length > 0
+                            Layout.fillWidth: true
+                            text: root.detailItem.title || ""
+                            textFormat: Text.PlainText
+                            color: Appearance.colors.colOnLayer1
+                            font.pixelSize: Appearance.font.pixelSize.normal
+                            font.weight: Font.DemiBold
+                            wrapMode: Text.Wrap
+                        }
+                        InfoRow { wrapValue: true; label: "Status"; value: root.detailItem.status || "unknown" }
+                        InfoRow { wrapValue: true; label: "Confidence"; value: root.detailItem.confidence || "unknown" }
+                        InfoRow { wrapValue: true; label: "Scope"; value: root.detailItem.verification_scope || "local" }
+                        InfoRow { wrapValue: true; label: "Expected"; value: root.detailItem.expected || "—" }
+                        InfoRow { wrapValue: true; label: "Detected"; value: root.detailItem.detected || "—" }
+                        InfoRow { wrapValue: true; label: "Source"; value: root.detailItem.source || "—" }
+                        StyledText {
+                            visible: text.length > 0
+                            Layout.fillWidth: true
+                            text: root.detailItem.explanation || ""
+                            textFormat: Text.PlainText
+                            color: Appearance.colors.colOnLayer1
+                            font.pixelSize: Appearance.font.pixelSize.small
+                            wrapMode: Text.Wrap
+                        }
+                        StyledText {
+                            visible: text.length > 0 && root.detailItem.status !== "pass"
+                            Layout.fillWidth: true
+                            text: root.detailItem.remediation || ""
+                            textFormat: Text.PlainText
+                            color: Appearance.colors.colSubtext
+                            font.pixelSize: Appearance.font.pixelSize.small
+                            wrapMode: Text.Wrap
+                        }
                         SmallButton { visible: root.detailItem.id === "ssh-effective-proof" && root.detailItem.status !== "pass"; iconName: "fact_check"; label: "Verify SSH"; emphasized: true; onClicked: { root.detailOpen = false; root.action(["verify-ssh-effective"]) } }
                     }
                     ColumnLayout {
                         visible: root.detailType === "service"
                         Layout.fillWidth: true
                         spacing: 7
-                        InfoRow { label: "Unit"; value: root.detailItem.name || "—" }
-                        InfoRow { label: "Runtime"; value: root.detailItem.running ? "Running" : "Inactive" }
-                        InfoRow { label: "Readiness"; value: root.detailItem.readiness || "unknown" }
-                        InfoRow { label: "Reason"; value: root.detailItem.readiness_reason || "—" }
-                        InfoRow { label: "PID"; value: String(root.detailItem.pid || 0) }
-                        InfoRow { label: "Memory"; value: root.detailItem.memory || "—" }
-                        InfoRow { label: "CPU time"; value: root.detailItem.cpu_time || "—" }
-                        InfoRow { label: "Started"; value: root.detailItem.started_at || "Not running" }
-                        InfoRow { label: "Restarts"; value: String(root.detailItem.restarts || 0) }
-                        InfoRow { label: "Result"; value: root.detailItem.result || "unknown" }
-                        InfoRow { label: "Boot policy"; value: `${root.detailItem.enabled_state || "unknown"} · expected ${root.detailItem.expected_state || "unknown"}` }
-                        InfoRow { label: "Listener"; value: root.detailItem.bind || "—" }
-                        InfoRow { label: "Config"; value: root.detailItem.fragment_path || "—" }
+                        InfoRow { wrapValue: true; label: "Unit"; value: root.detailItem.name || "—" }
+                        InfoRow { wrapValue: true; label: "Runtime"; value: root.detailItem.running ? "Running" : "Inactive" }
+                        InfoRow { wrapValue: true; label: "Readiness"; value: root.detailItem.readiness || "unknown" }
+                        InfoRow { wrapValue: true; label: "Reason"; value: root.detailItem.readiness_reason || "—" }
+                        InfoRow { wrapValue: true; label: "PID"; value: String(root.detailItem.pid || 0) }
+                        InfoRow { wrapValue: true; label: "Memory"; value: root.detailItem.memory || "—" }
+                        InfoRow { wrapValue: true; label: "CPU time"; value: root.detailItem.cpu_time || "—" }
+                        InfoRow { wrapValue: true; label: "Started"; value: root.detailItem.started_at || "Not running" }
+                        InfoRow { wrapValue: true; label: "Restarts"; value: String(root.detailItem.restarts || 0) }
+                        InfoRow { wrapValue: true; label: "Result"; value: root.detailItem.result || "unknown" }
+                        InfoRow { wrapValue: true; label: "Boot policy"; value: `${root.detailItem.enabled_state || "unknown"} · expected ${root.detailItem.expected_state || "unknown"}` }
+                        InfoRow { wrapValue: true; label: "Listener"; value: root.detailItem.bind || "—" }
+                        InfoRow { wrapValue: true; label: "Config"; value: root.detailItem.fragment_path || "—" }
                         StyledText { Layout.fillWidth: true; text: `Evidence: ${(root.detailItem.evidence_sources || []).join(" · ") || "system state"}`; color: Appearance.colors.colSubtext; font.pixelSize: Appearance.font.pixelSize.small; wrapMode: Text.WordWrap }
-                        RowLayout {
+                        Flow {
                             Layout.fillWidth: true
+                            spacing: 6
                             SmallButton { visible: root.detailItem.name === "lan-share" || root.detailItem.name === "wayvnc-remote" || root.detailItem.name === "tailscaled" || root.detailItem.name === "sshd"; iconName: "terminal"; label: "Logs"; onClicked: { root.selectedLogService = root.detailItem.name === "wayvnc-remote" ? "wayvnc" : root.detailItem.name; root.detailOpen = false; root.switchPage(5); Qt.callLater(() => root.requestLogs()) } }
                             SmallButton { visible: root.detailItem.name === "lan-share" || root.detailItem.name === "wayvnc-remote"; iconName: "restart_alt"; label: "Restart"; onClicked: { const name = root.detailItem.name; root.detailOpen = false; root.action(["service", name, "restart"]) } }
                             SmallButton { visible: root.detailItem.name === "tailscaled"; iconName: "restart_alt"; label: "Restart"; onClicked: { root.detailOpen = false; root.action(["system-service", "tailscaled", "restart"]) } }
@@ -2413,37 +2693,37 @@ Item {
                         visible: root.detailType === "listener"
                         Layout.fillWidth: true
                         spacing: 7
-                        InfoRow { label: "Service"; value: root.detailItem.name || "—" }
-                        InfoRow { label: "Unit"; value: root.detailItem.unit || "—" }
-                        InfoRow { label: "PID"; value: String(root.detailItem.pid || 0) }
-                        InfoRow { label: "Process"; value: root.detailItem.process || "—" }
-                        InfoRow { label: "Listeners"; value: (root.detailItem.endpoints || []).join(" · ") }
-                        InfoRow { label: "Scope"; value: root.detailItem.reachable_scope || "—" }
-                        InfoRow { label: "Policy"; value: root.detailItem.expected_policy || "—" }
-                        InfoRow { visible: (root.detailItem.authentication || "").length > 0; label: "Authentication"; value: root.detailItem.authentication || "—" }
+                        InfoRow { wrapValue: true; label: "Service"; value: root.detailItem.name || "—" }
+                        InfoRow { wrapValue: true; label: "Unit"; value: root.detailItem.unit || "—" }
+                        InfoRow { wrapValue: true; label: "PID"; value: String(root.detailItem.pid || 0) }
+                        InfoRow { wrapValue: true; label: "Process"; value: root.detailItem.process || "—" }
+                        InfoRow { wrapValue: true; label: "Listeners"; value: (root.detailItem.endpoints || []).join(" · ") }
+                        InfoRow { wrapValue: true; label: "Scope"; value: root.detailItem.reachable_scope || "—" }
+                        InfoRow { wrapValue: true; label: "Policy"; value: root.detailItem.expected_policy || "—" }
+                        InfoRow { wrapValue: true; visible: (root.detailItem.authentication || "").length > 0; label: "Authentication"; value: root.detailItem.authentication || "—" }
                         StyledText { Layout.fillWidth: true; text: `Evidence: ${(root.detailItem.evidence_sources || []).join(" · ")}`; color: Appearance.colors.colSubtext; font.pixelSize: Appearance.font.pixelSize.small; wrapMode: Text.WordWrap }
                     }
                     ColumnLayout {
                         visible: root.detailType === "device"
                         Layout.fillWidth: true
                         spacing: 7
-                        InfoRow { label: "Device"; value: root.detailItem.hostname || "—" }
-                        InfoRow { label: "DNS"; value: root.detailItem.dns_name || "—" }
-                        InfoRow { label: "OS"; value: root.detailItem.os || "—" }
-                        InfoRow { label: "State"; value: root.detailItem.online ? "Online" : "Offline" }
-                        InfoRow { label: "Addresses"; value: (root.detailItem.addresses || []).join(" · ") }
-                        InfoRow { label: "Last seen"; value: root.lastSeenText(root.detailItem.last_seen || "") }
+                        InfoRow { wrapValue: true; label: "Device"; value: root.detailItem.hostname || "—" }
+                        InfoRow { wrapValue: true; label: "DNS"; value: root.detailItem.dns_name || "—" }
+                        InfoRow { wrapValue: true; label: "OS"; value: root.detailItem.os || "—" }
+                        InfoRow { wrapValue: true; label: "State"; value: root.detailItem.online ? "Online" : "Offline" }
+                        InfoRow { wrapValue: true; label: "Addresses"; value: (root.detailItem.addresses || []).join(" · ") }
+                        InfoRow { wrapValue: true; label: "Last seen"; value: root.lastSeenText(root.detailItem.last_seen || "") }
                     }
                     ColumnLayout {
                         visible: root.detailType === "wake"
                         Layout.fillWidth: true
                         spacing: 7
-                        InfoRow { label: "Interface"; value: root.detailItem.interface_name || "—" }
-                        InfoRow { label: "Capability"; value: root.wakeCapabilityLabel(root.detailItem) }
-                        InfoRow { label: "Configuration"; value: root.wakeConfigLabel(root.detailItem) }
-                        InfoRow { label: "Verification"; value: root.verificationLabel(root.detailItem) }
-                        InfoRow { label: "Raw support"; value: root.detailItem.raw_supported || "—" }
-                        InfoRow { label: "Raw current"; value: root.detailItem.raw_current || "—" }
+                        InfoRow { wrapValue: true; label: "Interface"; value: root.detailItem.interface_name || "—" }
+                        InfoRow { wrapValue: true; label: "Capability"; value: root.wakeCapabilityLabel(root.detailItem) }
+                        InfoRow { wrapValue: true; label: "Configuration"; value: root.wakeConfigLabel(root.detailItem) }
+                        InfoRow { wrapValue: true; label: "Verification"; value: root.verificationLabel(root.detailItem) }
+                        InfoRow { wrapValue: true; label: "Raw support"; value: root.detailItem.raw_supported || "—" }
+                        InfoRow { wrapValue: true; label: "Raw current"; value: root.detailItem.raw_current || "—" }
                         StyledText { visible: (root.detailItem.error || "").length > 0; Layout.fillWidth: true; text: root.detailItem.error || ""; color: Appearance.colors.colSubtext; font.pixelSize: Appearance.font.pixelSize.small; wrapMode: Text.WordWrap }
                     }
                 }
@@ -2452,6 +2732,7 @@ Item {
     }
 
     Rectangle {
+        id: operationBanner
         visible: root.actionRunning && root.operationLabel.length > 0
         Accessible.role: Accessible.StaticText
         Accessible.name: `${root.operationLabel} · ${root.actionPhase || "running"} ${root.operationElapsedText()}`
@@ -2462,7 +2743,7 @@ Item {
         implicitHeight: 44
         z: 99
         radius: Appearance.radius.control
-        color: Appearance.colors.colLayer2Base
+        color: root.popupRaisedSurface
         border.width: 1
         border.color: Appearance.colors.colPrimary
         RowLayout {
@@ -2482,15 +2763,16 @@ Item {
         Accessible.name: root.toastMessage
         anchors.horizontalCenter: modal.horizontalCenter
         anchors.bottom: modal.bottom
-        anchors.bottomMargin: 18
-        width: Math.min(540, modal.width - 48)
-        implicitHeight: 44
+        anchors.bottomMargin: operationBanner.visible ? 26 + operationBanner.height : 18
+        width: Math.min(520, modal.width - 32, toastLabel.implicitWidth + 50)
+        implicitHeight: Math.max(44, toastContent.implicitHeight + 18)
         z: 100
         radius: Appearance.radius.control
-        color: root.toastError ? Appearance.colors.colErrorContainer : Appearance.colors.colLayer2Base
+        color: root.toastError ? ColorUtils.applyAlpha(Appearance.colors.colErrorContainer, 1) : root.popupRaisedSurface
         border.width: 1
         border.color: root.toastError ? Appearance.colors.colError : Appearance.colors.colLayer0Border
         RowLayout {
+            id: toastContent
             anchors.fill: parent
             anchors.leftMargin: 11
             anchors.rightMargin: 11
@@ -2501,11 +2783,13 @@ Item {
                 color: root.toastError ? Appearance.colors.colOnErrorContainer : Appearance.colors.colPrimary
             }
             StyledText {
+                id: toastLabel
                 Layout.fillWidth: true
                 text: root.toastMessage
+                textFormat: Text.PlainText
                 color: root.toastError ? Appearance.colors.colOnErrorContainer : Appearance.colors.colOnLayer1
                 font.pixelSize: Appearance.font.pixelSize.small
-                elide: Text.ElideRight
+                wrapMode: Text.Wrap
             }
         }
     }
@@ -2530,22 +2814,26 @@ Item {
                     width: overviewScroll.availableWidth
                     spacing: 10
 
-                    RowLayout {
+                    SetupPrompt {}
+
+                    GridLayout {
                         Layout.fillWidth: true
-                        spacing: 8
+                        columns: overviewScroll.availableWidth < 720 ? 2 : 4
+                        columnSpacing: 8
+                        rowSpacing: 8
                         Metric {
                             iconName: "vpn_lock"
-                            value: root.remoteState.tailscale.connected ? "Connected" : "Offline"
+                            value: root.remoteState.tailscale.connected ? "Connected" : root.remoteState.tailscale.available ? "Offline" : "Not installed"
                             label: "Tailscale"
-                            subtitle: root.remoteState.tailscale.connected ? "Private network ready" : "Recovery network unavailable"
-                            state: root.remoteState.tailscale.connected ? "active" : "danger"
+                            subtitle: root.remoteState.tailscale.connected ? "Private network ready" : "Private network for remote access"
+                            state: root.remoteState.tailscale.connected ? "active" : "neutral"
                         }
                         Metric {
                             iconName: "key"
-                            value: root.remoteState.services.sshd.ready ? "Ready" : root.remoteState.services.sshd.running ? "Verify" : "Down"
-                            label: "SSH recovery"
-                            subtitle: root.remoteState.ssh.secure ? "Key-only · root disabled" : "Review security evidence"
-                            state: root.remoteState.services.sshd.ready ? "active" : root.remoteState.services.sshd.running ? "neutral" : "danger"
+                            value: root.remoteState.services.sshd.ready ? "Configured" : root.remoteState.services.sshd.running ? "Verify" : root.remoteState.services.sshd.loaded ? "Off" : "Not set up"
+                            label: "SSH"
+                            subtitle: root.remoteState.ssh.secure ? "Key-only configuration checked" : "Review SSH settings"
+                            state: root.remoteState.services.sshd.ready ? "active" : "neutral"
                         }
                         Metric {
                             iconName: "folder_shared"
@@ -2563,11 +2851,15 @@ Item {
                         }
                     }
 
-                    Section { title: "Actions"; iconName: "bolt" }
-                    RowLayout {
+                    Section { visible: root.hasOverviewActions; title: "Actions"; iconName: "bolt" }
+                    Flow {
+                        visible: root.hasOverviewActions
                         Layout.fillWidth: true
                         spacing: 6
                         SmallButton {
+                            visible: root.remoteState.services.lan_share.loaded
+                                && (root.remoteState.services.lan_share.running || !root.shareStartBlocker)
+                            enabled: !root.actionRunning && (root.remoteState.services.lan_share.running || root.snapshotCurrent)
                             iconName: root.remoteState.services.lan_share.active ? "stop" : "play_arrow"
                             label: root.remoteState.services.lan_share.active ? "Stop share" : "Start share"
                             emphasized: !root.remoteState.services.lan_share.active
@@ -2575,6 +2867,7 @@ Item {
                         }
                         SmallButton {
                             visible: root.remoteState.services.wayvnc.active || root.remoteState.phone_guide.vnc.start_available
+                            enabled: !root.actionRunning && (root.remoteState.services.wayvnc.running || root.snapshotCurrent)
                             iconName: root.remoteState.services.wayvnc.active ? "stop" : "play_arrow"
                             label: root.remoteState.services.wayvnc.active ? "Stop desktop" : "Start desktop"
                             onClicked: root.action(["service", "wayvnc-remote", root.remoteState.services.wayvnc.active ? "stop" : "start"])
@@ -2582,16 +2875,19 @@ Item {
                         SmallButton {
                             iconName: "content_copy"
                             label: "Copy SSH"
+                            visible: root.remoteState.phone_guide.ssh_command.length > 0
+                            enabled: root.snapshotCurrent
                             onClicked: root.copyText(root.remoteState.phone_guide.ssh_command)
                         }
                         SmallButton {
-                            visible: root.remoteState.tailscale.serve.configured && root.remoteState.tailscale.serve.upstream_reachable && root.remoteState.tailscale.serve.url.length > 0
+                            visible: root.remoteState.phone_guide.share.upstream_reachable && root.remoteState.phone_guide.share.url.length > 0
+                            enabled: root.snapshotCurrent
                             iconName: "open_in_new"
                             label: "Open share"
-                            onClicked: root.openUrl(root.remoteState.tailscale.serve.url)
+                            onClicked: root.openUrl(root.remoteState.phone_guide.share.url)
                         }
-                        Item { Layout.fillWidth: true }
                         SmallButton {
+                            visible: root.remoteState.services.lan_share.loaded || root.remoteState.services.wayvnc.loaded
                             iconName: "lock"
                             label: "Lock sharing"
                             danger: root.remoteState.services.lan_share.active || root.remoteState.services.wayvnc.active
@@ -2600,7 +2896,8 @@ Item {
                     }
 
                     Rectangle {
-                        visible: root.issueChecks().length > 0 || root.verificationChecks().length > 0
+                        visible: root.issueChecks().length > 0
+                            || (root.remoteState.setup?.recovery_configured === true && root.verificationChecks().length > 0)
                         Layout.fillWidth: true
                         implicitHeight: attentionColumn.implicitHeight + 22
                         radius: Appearance.radius.card
@@ -2639,19 +2936,21 @@ Item {
                         }
                     }
 
-                    Section { title: "Remote paths"; detail: "Current detected values"; iconName: "route" }
+                    Section { visible: root.hasOverviewActions; title: "Remote paths"; iconName: "route" }
                     Rectangle {
+                        visible: root.hasOverviewActions
                         Layout.fillWidth: true
-                        implicitHeight: 132
+                        implicitHeight: remotePaths.implicitHeight + 22
                         radius: Appearance.radius.card
                         color: Appearance.colors.colLayer1Base
                         border.width: 1
                         border.color: Appearance.colors.colLayer0Border
                         ColumnLayout {
+                            id: remotePaths
                             anchors.fill: parent
                             anchors.margins: 11
                             spacing: 7
-                            InfoRow { label: "SSH"; value: root.remoteState.phone_guide.ssh_command }
+                            InfoRow { label: "SSH"; value: root.remoteState.phone_guide.ssh_command || "No endpoint" }
                             InfoRow {
                                 label: "Private share"
                                 value: !root.remoteState.tailscale.serve.configured ? "Serve not configured"
@@ -2659,7 +2958,7 @@ Item {
                                     : "Serve configured · upstream offline"
                             }
                             InfoRow { label: "Remote desktop"; value: root.remoteState.phone_guide.vnc.endpoint || "No endpoint" }
-                            InfoRow { label: "Exposure"; value: root.remoteState.tailscale.funnel.is_public ? "Public Funnel detected" : "No application-level public exposure detected" }
+                            InfoRow { label: "Exposure"; value: !root.listenerEvidenceAvailable && !root.remoteState.tailscale.funnel.is_public ? "Local listener check unavailable" : root.remoteState.exposure.summary || "Waiting for exposure check" }
                         }
                     }
 
@@ -2742,6 +3041,9 @@ Item {
                         title: "LAN Share"
                         iconName: "folder_shared"
                         controllable: true
+                        canStart: !root.shareStartBlocker
+                        allowRestart: !root.shareStartBlocker
+                        startUnavailableReason: root.shareStartBlocker
                         logService: "lan-share"
                         helpQuery: "private share"
                         subtitle: root.remoteState.services.lan_share.active
@@ -2827,10 +3129,26 @@ Item {
                     }
 
                     RowLayout {
-                        visible: !root.remoteState.ssh.effective_verified
+                        visible: root.remoteState.services.sshd.loaded
                         Layout.fillWidth: true
-                        SmallButton { iconName: "fact_check"; label: "Verify effective SSH"; emphasized: true; onClicked: root.action(["verify-ssh-effective"]) }
-                        StyledText { Layout.fillWidth: true; text: "Targeted sshd -T verification; Polkit may ask for authorization."; color: Appearance.colors.colSubtext; font.pixelSize: Appearance.font.pixelSize.smallest; elide: Text.ElideRight }
+                        SmallButton {
+                            iconName: "fact_check"
+                            label: root.remoteState.ssh.effective_verified ? "Check SSH again" : "Verify SSH configuration"
+                            emphasized: !root.remoteState.ssh.effective_verified
+                            enabled: root.remoteState.ssh.verification_available && !root.actionRunning
+                            onClicked: root.action(["verify-ssh-effective"])
+                        }
+                        StyledText {
+                            Layout.fillWidth: true
+                            text: !root.remoteState.ssh.verification_available
+                                ? "OpenSSH or authorization is unavailable."
+                                : root.remoteState.ssh.configuration_context?.scope === "tailnet-phone"
+                                ? `Read-only check for ${root.remoteState.ssh.configuration_context.peer_name} · ${root.remoteState.ssh.configuration_context.source}`
+                                : "Read-only check for a local connection. Polkit may ask for authorization."
+                            color: Appearance.colors.colSubtext
+                            font.pixelSize: Appearance.font.pixelSize.smallest
+                            wrapMode: Text.WordWrap
+                        }
                     }
 
                     RowLayout {
@@ -2859,7 +3177,7 @@ Item {
             Heading {
                 title: "Network & exposure"
                 subtitle: "Service-first view. Individual sockets are evidence, not the primary navigation."
-                meta: `${root.logicalListeners().length} logical service(s)`
+                meta: root.listenerEvidenceAvailable ? `${root.logicalListeners().length} logical service(s)` : "Local listener check unavailable"
             }
             ScrollView {
                 id: networkScroll
@@ -2873,12 +3191,13 @@ Item {
 
                     Rectangle {
                         Layout.fillWidth: true
-                        implicitHeight: 132
+                        implicitHeight: networkSummary.implicitHeight + 22
                         radius: Appearance.radius.card
                         color: Appearance.colors.colLayer1Base
                         border.width: 1
                         border.color: root.remoteState.tailscale.funnel.is_public ? Appearance.colors.colError : Appearance.colors.colLayer0Border
                         ColumnLayout {
+                            id: networkSummary
                             anchors.fill: parent
                             anchors.margins: 11
                             spacing: 6
@@ -2890,24 +3209,30 @@ Item {
                                     : "Configured · upstream offline"
                             }
                             InfoRow { label: "Upstream"; value: root.remoteState.tailscale.serve.upstream || "None" }
-                            InfoRow { label: "Public Funnel"; value: root.remoteState.tailscale.funnel.is_public ? "PUBLIC · review now" : "Off · tailnet only" }
+                            InfoRow {
+                                label: "Public Funnel"
+                                value: root.remoteState.tailscale.funnel.is_public ? "PUBLIC · review now"
+                                    : root.remoteState.tailscale.funnel.verification === "off" ? "Off"
+                                    : root.remoteState.tailscale.funnel.verification === "tailnet-only" ? "Tailnet only"
+                                    : "Could not verify"
+                            }
                             InfoRow { label: "Router/NAT"; value: root.remoteState.exposure.router_nat_verified ? "Verified" : "Not verified externally" }
                         }
                     }
 
-                    Section { title: "Private tailnet"; detail: String(root.listenersForGroup("private-network").length); iconName: "vpn_lock" }
+                    Section { visible: root.listenerEvidenceAvailable; title: "Private tailnet"; detail: String(root.listenersForGroup("private-network").length); iconName: "vpn_lock" }
                     Repeater {
                         model: root.listenersForGroup("private-network")
                         delegate: ListenerRow { required property var modelData; listener: modelData; onDetailsRequested: root.showDetail("listener", modelData) }
                     }
 
-                    Section { title: "Local network"; detail: String(root.listenersForGroup("local-network").length); iconName: "router" }
+                    Section { visible: root.listenerEvidenceAvailable; title: "Local network"; detail: String(root.listenersForGroup("local-network").length); iconName: "router" }
                     Repeater {
                         model: root.listenersForGroup("local-network")
                         delegate: ListenerRow { required property var modelData; listener: modelData; onDetailsRequested: root.showDetail("listener", modelData) }
                     }
 
-                    Section { title: "Loopback only"; detail: String(root.listenersForGroup("loopback").length); iconName: "developer_board" }
+                    Section { visible: root.listenerEvidenceAvailable; title: "Loopback only"; detail: String(root.listenersForGroup("loopback").length); iconName: "developer_board" }
                     Repeater {
                         model: root.listenersForGroup("loopback")
                         delegate: ListenerRow { required property var modelData; listener: modelData; onDetailsRequested: root.showDetail("listener", modelData) }
@@ -2981,8 +3306,7 @@ Item {
             spacing: 9
             Heading {
                 title: "Phone"
-                subtitle: "Task-oriented setup for Termux, Voyager, AVNC and the private share."
-                meta: root.remoteState.tailscale.phone ? (root.remoteState.tailscale.phone.online ? "Phone online" : "Phone offline") : "Phone not detected"
+                subtitle: "Connect a phone for terminal, files, or remote desktop access."
             }
             ScrollView {
                 id: phoneScroll
@@ -2994,158 +3318,136 @@ Item {
                     width: phoneScroll.availableWidth
                     spacing: 10
 
-                    Rectangle {
-                        visible: root.remoteState.tailscale.phone !== null
-                        Layout.fillWidth: true
-                        implicitHeight: 74
-                        radius: Appearance.radius.card
-                        color: Appearance.colors.colLayer1Base
-                        border.width: 1
-                        border.color: Appearance.colors.colLayer0Border
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.margins: 11
-                            spacing: 10
-                            Rectangle {
-                                Layout.preferredWidth: 38
-                                Layout.preferredHeight: 38
-                                radius: Appearance.radius.control
-                                color: Appearance.colors.colLayer2Base
-                                MaterialSymbol {
-                                    anchors.centerIn: parent
-                                    text: "smartphone"
-                                    iconSize: 20
-                                    color: root.remoteState.tailscale.phone && root.remoteState.tailscale.phone.online ? Appearance.colors.colPrimary : Appearance.colors.colSubtext
-                                }
-                            }
-                            ColumnLayout {
-                                Layout.fillWidth: true
-                                spacing: 1
-                                StyledText {
-                                    Layout.fillWidth: true
-                                    text: root.remoteState.tailscale.phone ? root.remoteState.tailscale.phone.hostname : "Phone"
-                                    color: Appearance.colors.colOnLayer1
-                                    font.pixelSize: Appearance.font.pixelSize.small
-                                    font.weight: Font.DemiBold
-                                    elide: Text.ElideRight
-                                }
-                                StyledText {
-                                    Layout.fillWidth: true
-                                    text: root.remoteState.tailscale.phone ? root.lastSeenText(root.remoteState.tailscale.phone.last_seen) : ""
-                                    color: Appearance.colors.colSubtext
-                                    font.pixelSize: Appearance.font.pixelSize.smallest
-                                    elide: Text.ElideRight
-                                }
-                            }
-                            Pill {
-                                label: root.remoteState.tailscale.phone && root.remoteState.tailscale.phone.online ? "Online" : "Offline"
-                                state: root.remoteState.tailscale.phone && root.remoteState.tailscale.phone.online ? "active" : "neutral"
-                            }
-                        }
-                    }
+                    SetupPrompt { inPhone: true }
 
-                    Section { title: "Readiness"; detail: "Evidence-derived · no intrusive phone probe"; iconName: "fact_check" }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 6
-                        Repeater {
-                            model: [
-                                {label:"Tailscale", icon:"vpn_lock", state:root.remoteState.phone_guide.readiness.tailscale.state, confidence:root.remoteState.phone_guide.readiness.tailscale.confidence},
-                                {label:"SSH", icon:"key", state:root.remoteState.phone_guide.readiness.ssh.state, confidence:root.remoteState.phone_guide.readiness.ssh.confidence},
-                                {label:"SFTP", icon:"folder", state:root.remoteState.phone_guide.readiness.sftp.state, confidence:root.remoteState.phone_guide.readiness.sftp.confidence},
-                                {label:"AVNC", icon:"desktop_windows", state:root.remoteState.phone_guide.readiness.avnc.state, confidence:root.remoteState.phone_guide.readiness.avnc.confidence},
-                                {label:"Share", icon:"folder_shared", state:root.remoteState.phone_guide.readiness.share.state, confidence:root.remoteState.phone_guide.readiness.share.confidence}
-                            ]
-                            delegate: Rectangle {
-                                required property var modelData
-                                Layout.fillWidth: true
-                                implicitHeight: 58
-                                radius: Appearance.radius.control
-                                color: Appearance.colors.colLayer1Base
-                                border.width: 1
-                                border.color: Appearance.colors.colLayer0Border
-                                ColumnLayout {
-                                    anchors.fill: parent
-                                    anchors.margins: 7
-                                    spacing: 1
-                                    RowLayout {
-                                        Layout.fillWidth: true
-                                        MaterialSymbol { text: modelData.icon; iconSize: 15; color: modelData.state === "ready" || modelData.state === "connected" || modelData.state === "observed" || modelData.state === "configured" || modelData.state === "available" ? Appearance.colors.colPrimary : Appearance.colors.colSubtext }
-                                        StyledText { Layout.fillWidth: true; text: modelData.label; color: Appearance.colors.colOnLayer1; font.pixelSize: Appearance.font.pixelSize.smallest; font.weight: Font.DemiBold; elide: Text.ElideRight }
-                                    }
-                                    StyledText { Layout.fillWidth: true; text: `${root.cap(modelData.state)} · ${modelData.confidence}`; color: Appearance.colors.colSubtext; font.pixelSize: Appearance.font.pixelSize.smallest; elide: Text.ElideRight }
-                                }
-                            }
-                        }
-                    }
-
-                    Section { title: "Quick reference"; detail: "Everyday use"; iconName: "menu_book" }
                     Rectangle {
                         Layout.fillWidth: true
-                        implicitHeight: 154
+                        implicitHeight: phoneDeviceContent.implicitHeight + 24
                         radius: Appearance.radius.card
                         color: Appearance.colors.colLayer1Base
                         border.width: 1
                         border.color: Appearance.colors.colLayer0Border
 
                         ColumnLayout {
+                            id: phoneDeviceContent
                             anchors.fill: parent
-                            anchors.margins: 10
-                            spacing: 6
+                            anchors.margins: 12
+                            spacing: 8
 
                             RowLayout {
                                 Layout.fillWidth: true
                                 spacing: 8
-
-                                ColumnLayout {
+                                MaterialSymbol { text: "smartphone"; iconSize: 20; color: Appearance.colors.colPrimary }
+                                StyledText {
                                     Layout.fillWidth: true
-                                    spacing: 3
-                                    InfoRow { label: "Terminal"; value: "archctl shell" }
-                                    InfoRow { label: "Files"; value: "Voyager" }
-                                    InfoRow { label: "Private Share"; value: "Generate QR" }
+                                    text: root.remoteState.tailscale.phone?.hostname || "Phone on your tailnet"
+                                    color: Appearance.colors.colOnLayer1
+                                    font.pixelSize: Appearance.font.pixelSize.normal
+                                    font.weight: Font.DemiBold
+                                    elide: Text.ElideRight
                                 }
+                                Pill {
+                                    visible: root.remoteState.tailscale.phone !== null
+                                    label: root.remoteState.tailscale.phone?.online ? "Online" : "Offline"
+                                    state: root.remoteState.tailscale.phone?.online ? "active" : "neutral"
+                                }
+                            }
 
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 3
-                                    InfoRow { label: "Desktop"; value: "archctl desktop-on → AVNC" }
-                                    InfoRow { label: "Status"; value: "archctl status" }
-                                    InfoRow { label: "Recovery"; value: "desktop-restart / share-restart" }
-                                }
+                            StyledText {
+                                Layout.fillWidth: true
+                                color: Appearance.colors.colSubtext
+                                font.pixelSize: Appearance.font.pixelSize.small
+                                wrapMode: Text.WordWrap
+                                text: root.phoneSelection.status === "saved-device-missing"
+                                    ? "Your saved phone is missing from this tailnet. Choose another device or clear the saved choice."
+                                    : root.remoteState.tailscale.phone
+                                    ? root.lastSeenText(root.remoteState.tailscale.phone.last_seen)
+                                    : root.phoneSelection.status === "choose-device"
+                                    ? "Choose a phone so Arch Remote can look for its SSH sign-in."
+                                    : "Connect your phone and this computer to the same Tailscale network."
+                            }
+
+                            StyledComboBox {
+                                visible: root.phoneSelection.devices.length > 0
+                                enabled: root.snapshotCurrent && !root.loading && !root.actionRunning && !actionProc.running
+                                Layout.fillWidth: true
+                                Layout.maximumWidth: 420
+                                buttonRadius: Appearance.radius.control
+                                outlined: true
+                                colBackground: Appearance.colors.colLayer2Base
+                                visiblePopupRows: 5
+                                readonly property var devices: root.phoneSelection.devices
+                                model: ["Choose automatically"].concat(devices.map(device =>
+                                    device.hostname + (device.online ? " · Online" : " · Offline")
+                                    + (devices.filter(peer => peer.hostname === device.hostname).length > 1
+                                        ? " · " + (device.addresses[0] || device.os) : "")))
+                                currentIndex: Math.max(0, devices.findIndex(device => device.id === root.phoneSelection.selected_id) + 1)
+                                displayText: root.remoteState.tailscale.phone?.hostname || "Choose a phone"
+                                Accessible.name: "Tailscale phone"
+                                onActivated: index => root.action(["select-phone", index > 0 ? devices[index - 1].id : ""])
+                            }
+
+                            SmallButton {
+                                visible: root.phoneSelection.status === "saved-device-missing"
+                                iconName: "device_reset"
+                                label: "Clear saved phone"
+                                enabled: root.snapshotCurrent && !actionProc.running
+                                onClicked: root.action(["select-phone", ""])
                             }
 
                             RowLayout {
                                 Layout.fillWidth: true
-                                Item { Layout.fillWidth: true }
+                                spacing: 8
+                                StyledText {
+                                    Layout.fillWidth: true
+                                    color: Appearance.colors.colSubtext
+                                    font.pixelSize: Appearance.font.pixelSize.small
+                                    wrapMode: Text.WordWrap
+                                    text: root.remoteState.phone_guide.readiness.ssh.state === "observed"
+                                        ? `SSH sign-in seen · ${root.ageText(root.remoteState.phone_guide.readiness.ssh.last_observed_at).replace("Updated ", "")}`
+                                        : root.remoteState.phone_guide.readiness.ssh.state === "user-confirmed"
+                                        ? "SSH sign-in confirmed by you"
+                                        : root.remoteState.tailscale.phone ? "A recent SSH sign-in has not been observed." : ""
+                                }
                                 SmallButton {
                                     iconName: "menu_book"
-                                    label: "View all commands"
-                                    emphasized: true
+                                    label: "Phone reference"
                                     onClicked: root.openReference("phone")
                                 }
                             }
                         }
                     }
 
-                    Section { title: "Termux · SSH"; iconName: "terminal" }
+                    Section { visible: root.remoteState.phone_guide.host.length > 0; title: "Terminal · SSH"; iconName: "terminal" }
                     Rectangle {
+                        visible: root.remoteState.phone_guide.host.length > 0
                         Layout.fillWidth: true
-                        implicitHeight: 178
+                        implicitHeight: phoneSshContent.implicitHeight + 22
                         radius: Appearance.radius.card
                         color: Appearance.colors.colLayer1Base
                         border.width: 1
                         border.color: Appearance.colors.colLayer0Border
                         ColumnLayout {
+                            id: phoneSshContent
                             anchors.fill: parent
                             anchors.margins: 11
                             spacing: 7
-                            StyledText { text: "Persistent SSH alias"; color: Appearance.colors.colOnLayer1; font.pixelSize: Appearance.font.pixelSize.small; font.weight: Font.DemiBold }
+                            InfoRow { label: "Connect"; value: root.remoteState.phone_guide.ssh_command }
+                            InfoRow { label: "Host fingerprint"; value: root.remoteState.phone_guide.fingerprint?.fingerprint || "Not available" }
+                            StyledText {
+                                Layout.fillWidth: true
+                                text: "Run the command in your phone’s SSH client. Compare the host fingerprint before accepting the first connection."
+                                color: Appearance.colors.colSubtext
+                                font.pixelSize: Appearance.font.pixelSize.small
+                                wrapMode: Text.WordWrap
+                            }
                             Rectangle {
                                 Layout.fillWidth: true
-                                Layout.preferredHeight: 90
+                                Layout.preferredHeight: phoneSshConfig.implicitHeight + 18
                                 radius: Appearance.radius.control
                                 color: Appearance.colors.colLayer2Base
                                 StyledText {
+                                    id: phoneSshConfig
                                     anchors.fill: parent
                                     anchors.margins: 9
                                     text: root.remoteState.phone_guide.ssh_config
@@ -3157,22 +3459,24 @@ Item {
                             }
                             RowLayout {
                                 Layout.fillWidth: true
-                                SmallButton { iconName: "content_copy"; label: "Copy config"; onClicked: root.copyText(root.remoteState.phone_guide.ssh_config) }
-                                SmallButton { iconName: "content_copy"; label: "Copy commands"; onClicked: root.copyText(root.remoteState.phone_guide.commands) }
+                                SmallButton { iconName: "content_copy"; label: "Copy command"; enabled: root.snapshotCurrent; onClicked: root.copyText(root.remoteState.phone_guide.ssh_command) }
+                                SmallButton { iconName: "content_copy"; label: "Copy SSH alias"; enabled: root.snapshotCurrent; onClicked: root.copyText(root.remoteState.phone_guide.ssh_config) }
                                 Item { Layout.fillWidth: true }
                             }
                         }
                     }
 
-                    Section { title: "Voyager · SFTP"; iconName: "folder" }
+                    Section { visible: root.remoteState.phone_guide.host.length > 0; title: "Files · SFTP"; iconName: "folder" }
                     Rectangle {
+                        visible: root.remoteState.phone_guide.host.length > 0
                         Layout.fillWidth: true
-                        implicitHeight: 142
+                        implicitHeight: sftpContent.implicitHeight + 22
                         radius: Appearance.radius.card
                         color: Appearance.colors.colLayer1Base
                         border.width: 1
                         border.color: Appearance.colors.colLayer0Border
                         ColumnLayout {
+                            id: sftpContent
                             anchors.fill: parent
                             anchors.margins: 11
                             spacing: 6
@@ -3192,7 +3496,7 @@ Item {
                             }
                             StyledText {
                                 Layout.fillWidth: true
-                                text: "Use Voyager’s own keypair. Private SSH keys are never shown or copied here."
+                                text: "Use an SFTP client such as Voyager on Android. Authorize the public key from that app and try opening a folder."
                                 color: Appearance.colors.colSubtext
                                 font.pixelSize: Appearance.font.pixelSize.smallest
                                 wrapMode: Text.WordWrap
@@ -3200,7 +3504,7 @@ Item {
                         }
                     }
 
-                    Section { title: "AVNC · Remote desktop"; iconName: "desktop_windows" }
+                    Section { title: "Remote desktop"; iconName: "desktop_windows" }
                     Rectangle {
                         Layout.fillWidth: true
                         implicitHeight: 94
@@ -3223,7 +3527,9 @@ Item {
                                 }
                                 StyledText {
                                     Layout.fillWidth: true
-                                    text: root.remoteState.phone_guide.vnc.endpoint || "No endpoint detected"
+                                    text: root.remoteState.phone_guide.vnc.start_available || root.remoteState.phone_guide.vnc.ready
+                                        ? root.remoteState.phone_guide.vnc.endpoint || "No endpoint detected"
+                                        : root.remoteState.phone_guide.vnc.unavailable_reason || "WayVNC setup required"
                                     color: Appearance.colors.colSubtext
                                     font.family: Appearance.font.family.monospace
                                     font.pixelSize: Appearance.font.pixelSize.small
@@ -3231,21 +3537,21 @@ Item {
                                 }
                             }
                             SmallButton {
-                                visible: !root.remoteState.phone_guide.vnc.running && root.remoteState.phone_guide.vnc.start_available
-                                iconName: "play_arrow"
-                                label: "Start"
-                                emphasized: true
-                                onClicked: root.action(["service", "wayvnc-remote", "start"])
+                                visible: root.remoteState.phone_guide.vnc.running || root.remoteState.phone_guide.vnc.start_available
+                                iconName: root.remoteState.phone_guide.vnc.running ? "stop" : "play_arrow"
+                                label: root.remoteState.phone_guide.vnc.running ? "Stop" : "Start"
+                                enabled: !root.actionRunning && (root.remoteState.phone_guide.vnc.running || root.snapshotCurrent)
+                                onClicked: root.action(["service", "wayvnc-remote", root.remoteState.phone_guide.vnc.running ? "stop" : "start"])
                             }
-                            SmallButton { iconName: "content_copy"; label: "Copy"; onClicked: root.copyText(root.remoteState.phone_guide.vnc.endpoint) }
-                            SmallButton { visible: root.remoteState.phone_guide.vnc.state === "unavailable" || root.remoteState.phone_guide.vnc.state === "degraded"; iconName: "troubleshoot"; label: "Diagnostics"; onClicked: root.showDetail("service", root.remoteState.services.wayvnc) }
+                            SmallButton { visible: root.remoteState.phone_guide.vnc.ready && root.remoteState.phone_guide.vnc.endpoint.length > 0; iconName: "content_copy"; label: "Copy"; enabled: root.snapshotCurrent; onClicked: root.copyText(root.remoteState.phone_guide.vnc.endpoint) }
+                            SmallButton { visible: !root.remoteState.phone_guide.vnc.ready; iconName: "help"; label: "Set up"; onClicked: root.openReference("remote desktop") }
                         }
                     }
 
                     Section { title: "Private share"; iconName: "folder_shared" }
                     Rectangle {
                         Layout.fillWidth: true
-                        implicitHeight: root.pairingState === "ready" ? 278 : 188
+                        implicitHeight: phoneShareContent.implicitHeight + 22
                         radius: Appearance.radius.card
                         color: Appearance.colors.colLayer1Base
                         border.width: 1
@@ -3254,6 +3560,7 @@ Item {
                             : Appearance.colors.colLayer0Border
 
                         ColumnLayout {
+                            id: phoneShareContent
                             anchors.fill: parent
                             anchors.margins: 11
                             spacing: 8
@@ -3312,14 +3619,32 @@ Item {
                                         && root.remoteState.phone_guide.share.upstream_reachable
                                     iconName: "open_in_new"
                                     label: "Open"
+                                    enabled: root.snapshotCurrent
                                     onClicked: root.openUrl(root.remoteState.phone_guide.share.url)
                                 }
                                 SmallButton {
                                     visible: root.remoteState.phone_guide.share.url.length > 0
                                     iconName: "content_copy"
                                     label: "Copy URL"
+                                    enabled: root.snapshotCurrent
                                     onClicked: root.copyText(root.remoteState.phone_guide.share.url)
                                 }
+                                SmallButton {
+                                    visible: root.remoteState.services.lan_share.running || (root.remoteState.services.lan_share.loaded && !root.shareStartBlocker)
+                                    iconName: root.remoteState.services.lan_share.running ? "stop" : "play_arrow"
+                                    label: root.remoteState.services.lan_share.running ? "Stop" : "Start"
+                                    enabled: !root.actionRunning && (root.remoteState.services.lan_share.running || root.snapshotCurrent)
+                                    onClicked: root.action(["service", "lan-share", root.remoteState.services.lan_share.running ? "stop" : "start"])
+                                }
+                            }
+
+                            StyledText {
+                                visible: text.length > 0
+                                Layout.fillWidth: true
+                                text: root.shareStartBlocker
+                                color: Appearance.colors.colSubtext
+                                font.pixelSize: Appearance.font.pixelSize.small
+                                wrapMode: Text.WordWrap
                             }
 
                             Rectangle {
@@ -3404,7 +3729,7 @@ Item {
                                             iconName: "qr_code_2"
                                             label: "Generate new"
                                             emphasized: true
-                                            enabled: !root.pairingBusy && !root.actionRunning
+                                            enabled: root.snapshotCurrent && !root.pairingBusy && !root.actionRunning
                                             onClicked: root.generatePairing()
                                         }
                                         SmallButton {
@@ -3472,25 +3797,15 @@ Item {
                                         ? "Generate new QR"
                                         : "Generate QR"
                                     emphasized: true
-                                    enabled: !root.pairingBusy && !root.actionRunning
+                                    enabled: root.snapshotCurrent && !root.pairingBusy && !root.actionRunning
                                     onClicked: root.generatePairing()
                                 }
 
                                 SmallButton {
-                                    visible: !root.remoteState.services.lan_share.running
-                                    iconName: "play_arrow"
-                                    label: "Start Share"
-                                    emphasized: true
-                                    onClicked: root.action(["service", "lan-share", "start"])
-                                }
-
-                                SmallButton {
-                                    visible: root.remoteState.services.lan_share.running
-                                        && !root.remoteState.phone_guide.share.pairing_available
-                                        && !root.remoteState.phone_guide.share.configured
-                                    iconName: "lan"
-                                    label: "View Network"
-                                    onClicked: root.switchPage(3)
+                                    visible: !root.remoteState.phone_guide.share.pairing_available
+                                    iconName: "help"
+                                    label: "Sharing setup"
+                                    onClicked: root.openReference("private share")
                                 }
                             }
                         }
@@ -3508,7 +3823,7 @@ Item {
             Heading {
                 title: "Logs"
                 subtitle: "Bounded journal diagnostics stay inside the control center."
-                meta: root.logsLoading ? "Refreshing…" : `${root.logEntryCount} entr${root.logEntryCount === 1 ? "y" : "ies"}`
+                meta: root.logsLoading ? "Refreshing…" : root.logError ? "Unavailable" : `${root.logEntryCount} entr${root.logEntryCount === 1 ? "y" : "ies"}`
             }
             RowLayout {
                 Layout.fillWidth: true
@@ -3547,13 +3862,17 @@ Item {
                 }
                 Item { Layout.fillWidth: true }
             }
-            RowLayout {
+            GridLayout {
+                id: logTools
+                readonly property bool compact: width < 650
                 Layout.fillWidth: true
-                Layout.preferredHeight: 38
-                Layout.maximumHeight: 38
                 Layout.alignment: Qt.AlignTop
-                spacing: 6
+                columns: 6
+                rowSpacing: 6
+                columnSpacing: 6
                 SmallButton {
+                    Layout.row: 0
+                    Layout.column: 0
                     iconName: "filter_alt"
                     label: root.logSeverity === "all" ? "All levels" : root.logSeverity === "warning" ? "Warnings+" : "Errors"
                     onClicked: {
@@ -3562,6 +3881,8 @@ Item {
                     }
                 }
                 SmallButton {
+                    Layout.row: 0
+                    Layout.column: 1
                     iconName: "schedule"
                     label: root.logWindow
                     onClicked: {
@@ -3571,9 +3892,13 @@ Item {
                 }
                 TextField {
                     id: logSearchField
+                    Layout.row: logTools.compact ? 1 : 0
+                    Layout.column: logTools.compact ? 0 : 2
+                    Layout.columnSpan: logTools.compact ? 6 : 1
                     Layout.fillWidth: true
                     implicitHeight: 38
-                    placeholderText: "Search this bounded window…"
+                    placeholderText: "Search logs…"
+                    placeholderTextColor: Appearance.colors.colSubtext
                     activeFocusOnTab: true
                     Accessible.name: "Search Arch Remote logs"
                     text: root.logSearch
@@ -3588,13 +3913,35 @@ Item {
                     }
                 }
                 SmallButton {
+                    Layout.row: 0
+                    Layout.column: logTools.compact ? 2 : 3
                     iconName: root.logFollow ? "pause" : "play_arrow"
                     label: root.logFollow ? "Follow ●" : "Follow"
                     emphasized: root.logFollow
                     onClicked: root.logFollow = !root.logFollow
                 }
-                SmallButton { iconName: "content_copy"; label: "Copy"; onClicked: root.copyText(root.logText) }
-                SmallButton { iconName: "download"; label: "Export"; onClicked: root.exportLogs() }
+                SmallButton {
+                    Layout.row: 0
+                    Layout.column: logTools.compact ? 3 : 4
+                    iconName: "content_copy"
+                    label: "Copy"
+                    enabled: root.logResultCurrent && root.logEntryCount > 0
+                    onClicked: root.copyText(root.logText)
+                }
+                SmallButton {
+                    Layout.row: 0
+                    Layout.column: logTools.compact ? 4 : 5
+                    iconName: "download"
+                    label: "Export"
+                    enabled: root.logResultCurrent && root.logEntryCount > 0
+                    onClicked: root.exportLogs()
+                }
+                Item {
+                    visible: logTools.compact
+                    Layout.row: 0
+                    Layout.column: 5
+                    Layout.fillWidth: true
+                }
             }
 
             Repeater {
@@ -3643,15 +3990,15 @@ Item {
                     anchors.fill: parent
                     anchors.margins: 11
                     spacing: 10
-                    MaterialSymbol { text: "description"; iconSize: 20; color: Appearance.colors.colSubtext }
+                    MaterialSymbol { text: root.logError ? "error_outline" : "description"; iconSize: 20; color: Appearance.colors.colSubtext }
                     ColumnLayout {
                         Layout.fillWidth: true
                         spacing: 2
-                        StyledText { Layout.fillWidth: true; text: `No ${root.selectedLogService} entries in ${root.logWindow}`; color: Appearance.colors.colOnLayer1; font.pixelSize: Appearance.font.pixelSize.small; font.weight: Font.DemiBold }
-                        StyledText { Layout.fillWidth: true; text: root.logSearch.length > 0 ? "No entries match the current search." : "No recent journal activity is a valid state."; color: Appearance.colors.colSubtext; font.pixelSize: Appearance.font.pixelSize.smallest; elide: Text.ElideRight }
+                        StyledText { Layout.fillWidth: true; text: root.logError ? "Could not load logs" : `No ${root.selectedLogService} entries in ${root.logWindow}`; color: Appearance.colors.colOnLayer1; font.pixelSize: Appearance.font.pixelSize.small; font.weight: Font.DemiBold }
+                        StyledText { Layout.fillWidth: true; text: root.logError || (root.logSearch.length > 0 ? "No entries match the current search." : "No recent journal activity."); color: Appearance.colors.colSubtext; font.pixelSize: Appearance.font.pixelSize.smallest; wrapMode: Text.WordWrap }
                     }
-                    SmallButton { visible: root.logWindow !== "6h"; iconName: "schedule"; label: "Show 6h"; onClicked: { root.logWindow = "6h"; root.requestLogs() } }
-                    SmallButton { visible: root.logWindow !== "24h"; iconName: "history"; label: "Show 24h"; onClicked: { root.logWindow = "24h"; root.requestLogs() } }
+                    SmallButton { visible: !root.logError && root.logWindow !== "6h"; iconName: "schedule"; label: "Show 6h"; onClicked: { root.logWindow = "6h"; root.requestLogs() } }
+                    SmallButton { visible: !root.logError && root.logWindow !== "24h"; iconName: "history"; label: "Show 24h"; onClicked: { root.logWindow = "24h"; root.requestLogs() } }
                     SmallButton { iconName: "refresh"; label: "Refresh"; onClicked: root.requestLogs() }
                 }
             }
@@ -3827,6 +4174,11 @@ Item {
                         text: root.remoteState.linger.enabled ? "User-service persistence: linger enabled." : "User-service persistence needs review; linger is not enabled."
                         color: Appearance.colors.colSubtext
                         font.pixelSize: Appearance.font.pixelSize.smallest
+                    }
+                    SmallButton {
+                        iconName: "help"
+                        label: "How to test wake"
+                        onClicked: root.openReference("verify the wake path")
                     }
                     Item { Layout.preferredHeight: 6 }
                 }

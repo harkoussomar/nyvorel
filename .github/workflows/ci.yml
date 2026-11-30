@@ -82,6 +82,33 @@ jobs:
       - name: Validate release publication engine
         run: bash scripts/ci/test-release-publication.sh
 
+  arch-remote:
+    name: Arch Remote native controller
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check the native controller and isolated service flows
+        run: bash scripts/ci/test-arch-remote.sh
+
+  backup-recovery:
+    name: Backup & Recovery native controller
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Exercise backup actions and isolated systemd responses
+        run: |
+          cargo test --locked --manifest-path rust/backup-recovery/Cargo.toml
+          cargo build --locked --manifest-path rust/backup-recovery/Cargo.toml
+          python3 rust/backup-recovery/tests/mock_systemctl.py rust/backup-recovery/target/debug/nyvorel-backup-recovery
+
   installer-recovery:
     name: Installer & recovery sandbox
     runs-on: ubuntu-latest

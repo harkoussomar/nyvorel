@@ -5,6 +5,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::process::Command;
 use std::time::Duration;
+use url::Url;
 
 fn command(binary: &str, args: &[&str]) -> (bool, String) {
     let mut command = Command::new(binary);
@@ -177,4 +178,130 @@ fn funnel(binary: &str) -> Value {
 
 pub fn run(binary: &str) -> Value {
     json!({"serve": serve(binary), "funnel": funnel(binary)})
+}
+
+fn is_local_share(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "http"
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+            && url.port() == Some(8000)
+            && url.path() == "/"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+fn public_funnel(config: &Value) -> Option<bool> {
+    if config.is_null() {
+        return Some(false);
+    }
+    let config = config.as_object()?;
+    if config.contains_key("error") || config.contains_key("Error") {
+        return None;
+    }
+    let mut public = false;
+    if let Some(funnel) = config.get("AllowFunnel").filter(|value| !value.is_null()) {
+        for exposed in funnel.as_object()?.values() {
+            public |= exposed.as_bool()?;
+        }
+    }
+    if let Some(foreground) = config.get("Foreground").filter(|value| !value.is_null()) {
+        for entry in foreground.as_object()?.values() {
+            public |= public_funnel(entry)?;
+        }
+    }
+    Some(public)
+}
+
+fn share_proxy(config: &Value) -> Option<(&str, &str)> {
+    config["Web"]
+        .as_object()?
+        .iter()
+        .find_map(|(host_port, vhost)| {
+            let (host, port) = host_port.rsplit_once(':')?;
+            let upstream = vhost["Handlers"]["/"]["Proxy"].as_str()?;
+            let https = config["TCP"][port]["HTTPS"] == true;
+            (port == "443" && host.ends_with(".ts.net") && https && is_local_share(upstream))
+                .then_some((host, upstream))
+        })
+}
+
+fn classify(config: Option<&Value>, installed: bool) -> Value {
+    let proof = config.and_then(public_funnel);
+    let proxy = config.and_then(share_proxy);
+    let private = proof == Some(false) && proxy.is_some();
+    let public = proof == Some(true);
+    let (host, upstream) = proxy.unwrap_or(("", ""));
+    json!({
+        "serve": {"available": installed, "active": proxy.is_some(), "configured": proxy.is_some(),
+            "url": if private { format!("https://{host}") } else { String::new() },
+            "host": host, "route_path": if proxy.is_some() { "/" } else { "" }, "upstream": upstream,
+            "upstream_tested": false, "upstream_reachable": false, "upstream_status": 0,
+            "tailnet_only": private, "is_public": public && proxy.is_some(),
+            "verification": if public && proxy.is_some() { "public" } else if private { "tailnet-only" }
+                else if proof.is_some() { "off" } else { "unknown" },
+            "health": if public && proxy.is_some() { "critical" } else if private { "healthy" }
+                else if proof.is_some() { "inactive" } else { "unknown" },
+            "source": "tailscale serve status --json"},
+        "funnel": {"available": installed, "active": public, "configured": public, "is_public": public,
+            "verification": if public { "public" } else if proof.is_some() { "off" } else { "unknown" },
+            "health": if public { "critical" } else if proof.is_some() { "healthy" } else { "unknown" },
+            "source": "tailscale serve status --json"}
+    })
+}
+
+pub fn collect(binary: &str) -> Value {
+    if binary.is_empty() {
+        return classify(None, false);
+    }
+    let (ok, output) = command(binary, &["serve", "status", "--json"]);
+    let config = ok
+        .then(|| serde_json::from_str::<Value>(&output).ok())
+        .flatten();
+    classify(config.as_ref(), true)
+}
+
+pub fn share_start_blocker(tailnet: &Value) -> Option<&'static str> {
+    let funnel = &tailnet["funnel"];
+    if funnel["is_public"] == true {
+        Some("Tailscale Funnel is public. Review it before starting Private Share.")
+    } else if funnel["verification"] != "off" && funnel["verification"] != "tailnet-only" {
+        Some("Could not verify that Tailscale Funnel is off. Check Tailscale and refresh.")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreground_funnel_prevents_mixed_routes_from_looking_private() {
+        let mut config = json!({
+            "TCP": {"443": {"HTTPS": true}},
+            "Web": {"desk.example.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8000"}}}}
+        });
+        let private = classify(Some(&config), true);
+        assert_eq!(private["serve"]["url"], "https://desk.example.ts.net");
+        assert!(share_start_blocker(&private).is_none());
+        config["Foreground"] =
+            json!({"session": {"AllowFunnel": {"desk.example.ts.net:8443": true}}});
+        let mixed = classify(Some(&config), true);
+        assert_eq!(mixed["funnel"]["is_public"], true);
+        assert_eq!(mixed["serve"]["url"], "");
+        assert!(share_start_blocker(&mixed).is_some());
+        assert!(share_start_blocker(&classify(None, true)).is_some());
+    }
+
+    #[test]
+    fn unrelated_proxy_never_becomes_the_private_share_url() {
+        let config = json!({
+            "TCP": {"443": {"HTTPS": true}},
+            "Web": {"desk.example.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8080"}}}}
+        });
+        assert_eq!(classify(Some(&config), true)["serve"]["configured"], false);
+    }
 }

@@ -1,7 +1,7 @@
 use crate::root_common::{
     age_hours, atomic_json, boolish, chown_root_group, file_mtime, freshness, hostname, merge,
     nonempty, now, number, read_json, run, string, user_ids, Lock, Paths, BACKEND_REVISION,
-    SCHEMA_VERSION, UI_CONTRACT,
+    RESTIC_JOB_STATE, SCHEMA_VERSION, UI_CONTRACT,
 };
 use chrono::DateTime;
 use regex::Regex;
@@ -16,7 +16,7 @@ fn systemctl_show(unit: &str) -> Value {
             "show",
             unit,
             "--no-pager",
-            "--property=LoadState,ActiveState,SubState,UnitFileState,Result,ExecMainStatus,ActiveEnterTimestamp,InactiveEnterTimestamp,NextElapseUSecRealtime,LastTriggerUSec",
+            "--property=LoadState,ActiveState,SubState,UnitFileState,Result,ExecMainCode,ExecMainStatus,ExecMainExitTimestamp,ConditionResult,ConditionTimestamp,ActiveEnterTimestamp,InactiveEnterTimestamp,NextElapseUSecRealtime,LastTriggerUSec",
         ],
         8,
     );
@@ -530,21 +530,31 @@ fn marker_provenance(
     let marker_uuid = string(&raw["backup_uuid"]);
     let marker_repo = string(&raw["repository_id"]);
     let marker_snapshot = string(&raw["snapshot_id"]);
-    let identity = !marker_uuid.is_empty()
-        && marker_uuid == uuid
-        && (repository.is_empty() || (!marker_repo.is_empty() && marker_repo == repository));
+    let identity = if marker_uuid.is_empty() || marker_uuid != uuid
+        || (!repository.is_empty() && !marker_repo.is_empty() && marker_repo != repository)
+    {
+        json!(false)
+    } else if repository.is_empty() || marker_repo.is_empty() {
+        Value::Null
+    } else {
+        json!(true)
+    };
     let snapshot_current = if snapshot.is_empty() {
         Value::Null
     } else {
         json!(!marker_snapshot.is_empty() && marker_snapshot == snapshot)
     };
     merge(&mut result, &raw);
-    result["identity_valid"] = json!(identity);
+    result["identity_valid"] = identity.clone();
     result["snapshot_current"] = snapshot_current.clone();
-    if !identity {
+    if identity == false {
         result["provenance_state"] = json!("identity-mismatch");
         result["fresh"] = json!(false);
         result["freshness"] = json!("invalid");
+    } else if identity.is_null() || snapshot_current.is_null() {
+        result["provenance_state"] = json!("unknown");
+        result["fresh"] = json!(false);
+        result["freshness"] = json!("unknown");
     } else if snapshot_current == false {
         result["provenance_state"] = json!("superseded");
         result["fresh"] = json!(false);
@@ -660,18 +670,18 @@ fn overall(
         && disk["mounted_identity_verified"] == true
         && disk["filesystem_accessible"] == true
     {
-        json!({"status": "protected", "label": "Protected",
-            "summary": "Protection is current and the verified backup filesystem is mounted."})
+        json!({"status": "protected", "label": "Backups current",
+            "summary": "The latest backup and restore point are within their age targets."})
     } else if restic_ready
         && timeshift_ready
         && disk["connected"] == true
         && disk["mounted"] != true
     {
-        json!({"status": "protected-unmounted", "label": "Protected",
-            "summary": "Protection is current; the backup HDD is connected but intentionally unmounted."})
+        json!({"status": "protected-unmounted", "label": "Backups current",
+            "summary": "Last known backups are within their age targets. The drive is unmounted."})
     } else if restic_ready && timeshift_ready && disk["connected"] != true {
-        json!({"status": "protected-offline", "label": "Protected",
-            "summary": "Protection is current; the backup HDD is offline by design."})
+        json!({"status": "protected-offline", "label": "Backups current",
+            "summary": "Last known backups are within their age targets. The drive is offline."})
     } else {
         json!({"status": "unverified", "label": "Not verified",
             "summary": "Some protection evidence is missing, stale, or has not been verified yet."})
@@ -886,6 +896,7 @@ fn collect(paths: &Paths) -> Result<(Value, Value), String> {
     let timer = systemctl_show("restic-system-backup.timer");
     let maintenance_timer = systemctl_show("restic-maintenance.timer");
     let service = systemctl_show("restic-system-backup.service");
+    let job = read_json(&paths.state(RESTIC_JOB_STATE), Value::Null);
     let state_timer = systemctl_show("backup-recovery-state.timer");
 
     let latest_ts = iso_timestamp(&string(&restic["latest"]["time"]));
@@ -899,6 +910,9 @@ fn collect(paths: &Paths) -> Result<(Value, Value), String> {
             "timer": timer, "maintenance_timer": maintenance_timer, "service": service,
         }),
     );
+    if job.is_object() {
+        restic["last_job"] = json!({"status": job["status"], "result": job["result"], "time": job["time"]});
+    }
     let repo_id = string(&restic["repository_id"]);
     let snapshot_id = string(&restic["latest"]["id"]);
     restic["check"] = marker_provenance(

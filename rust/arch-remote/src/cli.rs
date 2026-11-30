@@ -81,7 +81,7 @@ pub fn run(args: &[String]) -> i32 {
         "desktop-restart" => vec!["service", "wayvnc-remote", "restart"],
         "lockdown" => vec!["lockdown"],
         _ => {
-            eprintln!("Usage: arch-remote status|share-on|share-off|share-restart|desktop-on|desktop-off|desktop-restart|lockdown|operation");
+            eprintln!("Usage: nyvorel remote status|share-on|share-off|share-restart|desktop-on|desktop-off|desktop-restart|lockdown|operation");
             return 2;
         }
     }.into_iter().map(str::to_string).collect();

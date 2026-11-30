@@ -92,7 +92,7 @@ fn service_state(name: &'static str, scope: &'static str, expected_running: bool
     let Ok(Some(output)) = process::run(&mut command, Duration::from_secs(4)) else {
         return fallback;
     };
-    if !output.status.success() && output.stdout.trim().is_empty() {
+    if !output.status.success() {
         return fallback;
     }
     let values = parse_values(&output.stdout);

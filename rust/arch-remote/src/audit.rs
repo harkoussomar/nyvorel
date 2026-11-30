@@ -168,12 +168,15 @@ pub fn derive(input: &Value) -> Value {
     let wayvnc_launcher = field(paths, "wayvnc_launcher");
     let wayvnc_dropin = field(paths, "wayvnc_dropin");
     let manifest = field(paths, "manifest");
+    let native = tailscale["phone_selection"].is_object();
+    let ssh_not_configured =
+        native && services["sshd"]["loaded"] != true && !truth(&ssh["dropin_exists"]);
     let tailscale_not_configured = !truth(&tailscale["available"])
         && !truth(&services["tailscaled"]["loaded"])
         && !truth(&tailscale["connected"]);
     let wayvnc_not_configured =
         !truth(&services["wayvnc"]["loaded"]) && field(wayvnc, "config_mode") == "missing";
-    let remote_services_configured = truth(&services["tailscaled"]["loaded"])
+    let remote_services_configured = (!native && truth(&services["tailscaled"]["loaded"]))
         || truth(&services["lan_share"]["loaded"])
         || truth(&services["wayvnc"]["loaded"]);
     let mut checks = Vec::new();
@@ -184,6 +187,8 @@ pub fn derive(input: &Value) -> Value {
             "critical",
             if truth(&services["sshd"]["running"]) {
                 "pass"
+            } else if ssh_not_configured {
+                "not-configured"
             } else {
                 "fail"
             },
@@ -295,21 +300,24 @@ pub fn derive(input: &Value) -> Value {
             ),
         ] {
             let detected = effective[key].as_str().unwrap_or("unknown");
+            let key_policy_conflict =
+                native && id == "pubkey-on" && ssh["key_only"] != true && detected == "yes";
             checks.push(options(
                 check(
                     id,
                     "SSH",
                     severity,
-                    if detected.to_lowercase() == expected {
+                    if !key_policy_conflict && detected.to_lowercase() == expected {
                         "pass"
                     } else {
                         "fail"
                     },
-                    title,
+                    if native && id == "pubkey-on" { "SSH uses public-key authentication only" } else { title },
                     expected,
-                    detected,
+                    if key_policy_conflict { "Other authentication methods allowed or required" } else { detected },
                     &field(ssh, "source"),
-                    "Verified against the daemon's effective configuration.",
+                    if native { "Checked the on-disk configuration for the connection shown in the evidence." }
+                        else { "Verified against the daemon's effective configuration." },
                     "Review the effective sshd policy before changing authentication.",
                 ),
                 "root",
@@ -353,11 +361,12 @@ pub fn derive(input: &Value) -> Value {
                 "SSH",
                 "info",
                 "pass",
-                "Effective SSH configuration independently verified",
+                if native { "SSH configuration checked for a specific connection" } else { "Effective SSH configuration independently verified" },
                 "sshd -T verified",
                 &field(ssh, "source"),
                 &field(ssh, "source"),
-                "Configured and effective SSH state are independently distinguished.",
+                if native { "OpenSSH evaluated the current files for the listed addresses. Phone sign-in evidence is shown on the Phone page." }
+                    else { "Configured and effective SSH state are independently distinguished." },
                 "No action required.",
             ),
             "none",
@@ -372,7 +381,7 @@ pub fn derive(input: &Value) -> Value {
         } else {
             "not verified".into()
         };
-        checks.push(options(check("ssh-effective-proof", "SSH", "warning", "unknown",
+        checks.push(options(check("ssh-effective-proof", "SSH", "warning", if ssh_not_configured {"not-configured"} else {"unknown"},
             "Effective SSH configuration needs verification", "effective sshd -T output", &effective_error,
             &field(ssh,"source"),
             "Configured hardening looks correct, but this local claim is important enough to require effective daemon evidence.",
@@ -435,7 +444,10 @@ pub fn derive(input: &Value) -> Value {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let detected = if unexpected.is_empty() {
+    let listener_evidence_available = exposure["listener_evidence"]["available"] != false;
+    let detected = if !listener_evidence_available {
+        field(&exposure["listener_evidence"], "message")
+    } else if unexpected.is_empty() {
         "expected binds".to_string()
     } else {
         unexpected
@@ -449,7 +461,9 @@ pub fn derive(input: &Value) -> Value {
             "application-exposure",
             "Exposure",
             "critical",
-            if unexpected.is_empty() {
+            if !listener_evidence_available {
+                "unknown"
+            } else if unexpected.is_empty() {
                 "pass"
             } else {
                 "fail"
@@ -463,7 +477,11 @@ pub fn derive(input: &Value) -> Value {
         ),
         "none",
         "local",
-        "verified",
+        if listener_evidence_available {
+            "verified"
+        } else {
+            "unverified"
+        },
         false,
         vec!["ss".into(), "Tailscale Serve/Funnel state".into()],
     ));

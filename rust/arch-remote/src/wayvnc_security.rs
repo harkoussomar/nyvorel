@@ -55,6 +55,21 @@ fn executable(path: &Path) -> bool {
 }
 
 pub fn run(config: &str, key: &str, cert: &str, launcher: &str, dropin: &str) -> Value {
+    inspect(config, key, cert, launcher, dropin, false)
+}
+
+pub fn collect(config: &str, key: &str, cert: &str, launcher: &str, dropin: &str) -> Value {
+    inspect(config, key, cert, launcher, dropin, true)
+}
+
+fn inspect(
+    config: &str,
+    key: &str,
+    cert: &str,
+    launcher: &str,
+    dropin: &str,
+    strict: bool,
+) -> Value {
     let config_path = Path::new(config);
     let key_path = Path::new(key);
     let cert_path = Path::new(cert);
@@ -77,6 +92,9 @@ pub fn run(config: &str, key: &str, cert: &str, launcher: &str, dropin: &str) ->
     let relaxed = cfg
         .get("relax_encryption")
         .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    let pam = cfg
+        .get("enable_pam")
+        .is_some_and(|value| !value.eq_ignore_ascii_case("false"));
     let tls_files_ok = key_path.is_file()
         && cert_path.is_file()
         && cfg
@@ -96,7 +114,8 @@ pub fn run(config: &str, key: &str, cert: &str, launcher: &str, dropin: &str) ->
         && password.chars().count() >= 20
         && tls_files_ok
         && !broken_crypto
-        && !relaxed;
+        && !relaxed
+        && !pam;
     let hardcoded_tailnet =
         Regex::new(r"\b100\.(?:\d{1,3}\.){2}\d{1,3}:5900\b").expect("static regular expression");
     let dynamic_launcher = launcher_path.is_file()
@@ -123,8 +142,16 @@ pub fn run(config: &str, key: &str, cert: &str, launcher: &str, dropin: &str) ->
     .filter(|output| output.status.success())
     .map(|output| output.stdout.trim().to_string())
     .unwrap_or_default();
-    let effective_launcher =
-        effective_exec.contains("wayvnc-remote") && !effective_exec.contains("100.");
+    let effective_launcher = if strict {
+        effective_exec.starts_with("{ path=")
+            && effective_exec
+                .strip_prefix("{ path=")
+                .and_then(|args| args.split_once(" ;").map(|(path, _)| path))
+                == Some(launcher)
+            && effective_exec.matches("{ path=").count() == 1
+    } else {
+        effective_exec.contains("wayvnc-remote") && !effective_exec.contains("100.")
+    };
     let ok = config_ok && dynamic_launcher && secure_dropin && effective_launcher;
     let mut reasons = Vec::new();
     if !config_ok {

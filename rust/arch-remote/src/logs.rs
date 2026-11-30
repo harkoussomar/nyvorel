@@ -1,6 +1,7 @@
 //! Bounded, redacted journal inspection. No service action or export occurs here.
 use regex::Regex;
 use serde_json::{json, Value};
+use std::io;
 use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -55,8 +56,55 @@ fn source(service: &str) -> Option<(&'static str, bool)> {
     }
 }
 
-fn journal(unit: &str, user: bool, since: &str) -> Result<String, ()> {
+#[derive(Debug, PartialEq, Eq)]
+enum JournalError {
+    Unavailable,
+    PermissionDenied,
+    Timeout,
+    Failed,
+}
+
+impl JournalError {
+    fn response(self) -> Value {
+        let (state, message) = match self {
+            Self::Unavailable => ("unavailable", "journalctl is unavailable."),
+            Self::PermissionDenied => (
+                "permission-denied",
+                "You do not have permission to read this service’s journal.",
+            ),
+            Self::Timeout => ("timeout", "The journal did not respond in time. Try again."),
+            Self::Failed => ("read-failed", "Could not read this service’s journal."),
+        };
+        json!({"error": true, "state": state, "message": message})
+    }
+}
+
+fn journal_output(output: io::Result<Option<process::Output>>) -> Result<String, JournalError> {
+    let output = match output {
+        Ok(Some(output)) => output,
+        Ok(None) => return Err(JournalError::Timeout),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(JournalError::Unavailable)
+        }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(JournalError::PermissionDenied)
+        }
+        Err(_) => return Err(JournalError::Failed),
+    };
+    let stderr = output.stderr.to_ascii_lowercase();
+    if stderr.contains("permission denied") || stderr.contains("insufficient permissions") {
+        return Err(JournalError::PermissionDenied);
+    }
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(JournalError::Failed)
+    }
+}
+
+fn journal(unit: &str, user: bool, since: &str) -> Result<String, JournalError> {
     let mut command = Command::new("journalctl");
+    command.env("LC_ALL", "C");
     if user {
         command.arg("--user");
     }
@@ -71,10 +119,7 @@ fn journal(unit: &str, user: bool, since: &str) -> Result<String, ()> {
         "-o",
         "json",
     ]);
-    Ok(process::run(&mut command, Duration::from_secs(10))
-        .map_err(|_| ())?
-        .map(|output| output.stdout)
-        .unwrap_or_default())
+    journal_output(process::run(&mut command, Duration::from_secs(10)))
 }
 
 fn timestamp_text(timestamp: f64) -> String {
@@ -258,7 +303,7 @@ pub fn run(args: &[String]) -> Value {
     };
     let output = match journal(unit, user, since) {
         Ok(text) => text,
-        Err(_) => return json!({"error": true, "message": "journalctl is unavailable."}),
+        Err(error) => return error.response(),
     };
     let mut entries = Vec::new();
     let search_lower = search.to_lowercase();
@@ -335,4 +380,45 @@ pub fn run(args: &[String]) -> Value {
     json!({"ok": true, "service": service, "severity": severity, "window": window, "search": search,
         "entries": entries, "raw": display, "text": display, "known_issues": known_strings,
         "known_issue_objects": known, "bounded": true, "entry_count": entries.len()})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{journal_output, process, JournalError};
+    use std::io;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn output(exit_code: i32, stdout: &str, stderr: &str) -> io::Result<Option<process::Output>> {
+        Ok(Some(process::Output {
+            status: std::process::ExitStatus::from_raw(exit_code << 8),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }))
+    }
+
+    #[test]
+    fn successful_empty_journal_is_an_empty_result() {
+        assert_eq!(journal_output(output(0, "", "")), Ok(String::new()));
+    }
+
+    #[test]
+    fn journal_errors_do_not_return_partial_or_empty_results() {
+        assert_eq!(
+            journal_output(output(
+                1,
+                "partial stdout",
+                "No journal files were opened due to insufficient permissions."
+            )),
+            Err(JournalError::PermissionDenied)
+        );
+        assert_eq!(
+            journal_output(output(1, "", "Failed to open journal")),
+            Err(JournalError::Failed)
+        );
+        assert_eq!(journal_output(Ok(None)), Err(JournalError::Timeout));
+        assert_eq!(
+            journal_output(Err(io::ErrorKind::NotFound.into())),
+            Err(JournalError::Unavailable)
+        );
+    }
 }

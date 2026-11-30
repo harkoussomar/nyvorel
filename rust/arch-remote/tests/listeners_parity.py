@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exact listener parsing parity with disposable `ss` output."""
+"""Listener parsing parity for known binds and native error-state checks."""
 import json
 import os
 from pathlib import Path
@@ -48,11 +48,8 @@ def main():
             f"LISTEN 0 32 [{IPV6}]:5900 [::]:* users:((\"wayvnc\",pid=77,fd=5))\n"
             "LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n"
             f"LISTEN 0 128 {IPV4}:443 0.0.0.0:*\n"
-            "LISTEN 0 128 100.44.55.66:80 0.0.0.0:*\n"
             "LISTEN 0 128 *:9999 *:*\n"
-            "LISTEN 0 128 192.168.1.3:8443 0.0.0.0:*\n"
-            "LISTEN 0 128 127.0.0.1:0 0.0.0.0:*\n"
-            "malformed row\n",
+            "LISTEN 0 128 192.168.1.3:8443 0.0.0.0:*\n",
             "",
         )
         for output in cases:
@@ -67,9 +64,15 @@ def main():
         assert python(env, function="snapshot_listeners_state", rust_path=bad_binary) == python(env)
         env["ARCH_REMOTE_SS_FAIL"] = "1"
         assert rust(env) == python(env)
+
+        fixture.write_text("LISTEN 0 128 100.44.55.66:80 0.0.0.0:*\n", encoding="utf-8")
+        assert rust(env)[0]["bind_scope"] == "bound"
+        fixture.write_text("malformed row\n", encoding="utf-8")
+        assert rust(env)["error"] is True
+
         env["PATH"] = str(root / "empty")
-        assert rust(env) == python(env)
-        print("Arch Remote listener collector parity: passed")
+        assert rust(env)["error"] is True
+        print("Arch Remote listener collector parity and error states: passed")
 
 
 if __name__ == "__main__":

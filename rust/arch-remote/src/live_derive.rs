@@ -56,6 +56,23 @@ pub fn derive(input: &Value) -> Option<Value> {
         "qrencode_available": input["qrencode_available"],
         "user": input["user"], "home": input["home"],
     }));
+    if tailscale["phone_selection"].is_object() {
+        state["setup"] = json!(crate::setup::derive(&state, &guide));
+        state["profile"] =
+            if yes(&services["wayvnc"]["ready"]) && yes(&services["lan_share"]["reachable"]) {
+                json!("Sharing & desktop on")
+            } else if profile == "Secure idle" {
+                if yes(&services["sshd"]["ready"]) {
+                    json!("Recovery available")
+                } else {
+                    json!("Recovery needs review")
+                }
+            } else if profile == "Custom" {
+                json!("Setup incomplete")
+            } else {
+                json!(profile)
+            };
+    }
     let activity = crate::activity::derive(
         &state,
         &input["activity_existing"],

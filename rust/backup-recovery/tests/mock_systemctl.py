@@ -4,10 +4,11 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target/release/nyvorel-backup-recovery"
+BINARY = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "target/release/nyvorel-backup-recovery"
 
 
 def call(env, *args):
@@ -34,8 +35,10 @@ case "$1" in
       case "$unit" in
         *.service)
           state=inactive
+          load=loaded
           if [ "$TEST_BUSY" = 1 ] && [ "$unit" = backup-recovery-backup.service ]; then state=active; fi
-          printf 'Id=%s\\nLoadState=loaded\\nActiveState=%s\\nSubState=dead\\nResult=success\\nExecMainStatus=0\\n\\n' "$unit" "$state"
+          if [ "$TEST_MISSING_STATE" = 1 ] && [ "$unit" = backup-recovery-state.service ]; then load=not-found; fi
+          printf 'Id=%s\\nLoadState=%s\\nActiveState=%s\\nSubState=dead\\nResult=success\\nExecMainCode=1\\nExecMainStatus=0\\nExecMainStartTimestampMonotonic=41\\nExecMainExitTimestampMonotonic=43\\n\\n' "$unit" "$load" "$state"
           ;;
       esac
     done
@@ -57,8 +60,12 @@ esac
         live = call(env, "snapshot")
         assert live["snapshot_mode"] == "fast-live"
         assert live["actions"]["backup"]["active_state"] == "inactive"
+        assert live["actions"]["backup"]["exec_started_usec"] == 41
+        assert live["actions"]["backup"]["exec_finished_usec"] == 43
+        assert call({**env, "TEST_MISSING_STATE": "1"}, "snapshot")["setup_status"] == "service-unavailable"
 
-        assert call(env, "action", "backup")["accepted"] is True
+        receipt = call(env, "action", "backup")
+        assert receipt["accepted"] is True and receipt["submitted_usec"] > 43 and receipt["boot_id"]
         busy_env = {**env, "TEST_BUSY": "1"}
         busy = call(busy_env, "action", "eject")
         assert busy["error"] == "busy" and busy["current_action"] == "backup"

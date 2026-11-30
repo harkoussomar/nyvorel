@@ -60,7 +60,14 @@ def main():
         empty.mkdir()
         (empty / "dirname").symlink_to("/usr/bin/dirname")
         env["PATH"] = str(empty)
-        assert run(RUST, env, "sshd") == run(PYTHON, env, "sshd")
+        assert run(RUST, env, "sshd")["state"] == "unavailable"
+
+        env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
+        journal.write_text(
+            "#!/bin/sh\nprintf '%s\\n' 'No journal files were opened due to insufficient permissions.' >&2\nexit 1\n",
+            encoding="utf-8",
+        )
+        assert run(RUST, env, "sshd")["state"] == "permission-denied"
         print("Arch Remote bounded logs and secret-redaction parity: passed")
 
 

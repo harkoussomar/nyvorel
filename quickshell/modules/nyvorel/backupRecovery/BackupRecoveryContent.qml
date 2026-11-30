@@ -1,5 +1,6 @@
 import qs
 import qs.modules.common
+import qs.modules.common.functions
 import qs.modules.common.widgets
 import QtQuick
 import QtQuick.Controls
@@ -56,11 +57,9 @@ Item {
     property string helperPath: Quickshell.shellPath("scripts/system/nyvorel-backup-recovery")
     property int selectedPage: 0
     property int activePage: 0
-    property int previousPage: 0
     property bool pageShown: true
     property real pageShift: 0
     property int pageDirection: 1
-    property bool pageTransitioning: false
     property bool modalShown: false
     property bool loading: false
     property bool initialStateReady: false
@@ -68,10 +67,14 @@ Item {
     property string snapshotRequestKind: ""
     property bool actionPending: false
     property string lastRequestedAction: ""
-    property int actionWaitTicks: 0
+    property real submittedActionUsec: 0
+    property string submittedBootId: ""
+    property bool requestedActionStarted: false
     property string toastMessage: ""
     property bool toastError: false
+    property string lastActionError: ""
     property bool helpOpen: false
+    property string helpTopic: ""
     property bool confirmOpen: false
     property string confirmAction: ""
     property string confirmTitle: ""
@@ -83,7 +86,10 @@ Item {
     readonly property bool globallyBusy: root.actionPending || root.protectionState.action_running === true
     readonly property bool overlayOpen: root.helpOpen || root.confirmOpen
     readonly property bool compactNavigation: root.width < 960
+    readonly property bool setupNeeded: ["service-unavailable", "state-missing"].includes(root.protectionState.setup_status)
     readonly property var currentOperation: root.protectionState.operation || ({})
+    readonly property color popupSurface: ColorUtils.applyAlpha(Appearance.colors.colLayer1Base, 1)
+    readonly property color popupRaisedSurface: ColorUtils.applyAlpha(Appearance.colors.colLayer2Base, 1)
 
     onHelpOpenChanged: {
         if (root.helpOpen) Qt.callLater(() => helpCloseButton.forceActiveFocus())
@@ -123,6 +129,14 @@ Item {
         {name:"Disk Health", icon:"hard_drive"},
         {name:"Recovery", icon:"health_and_safety"}
     ]
+
+    readonly property var helpTopics: ({
+        setup: ["Set up backup", "Connect a dedicated drive and decide which files to protect. On a new system, the backup services and repository need to be configured before the first run. The setup instructions also cover reconnecting an existing repository."],
+        files: ["Recover files", "Choose a Restic snapshot from before the files were lost. Restore into a new folder first, then inspect the files and move them back when you’re ready."],
+        rollback: ["Roll back an update", "Choose a Timeshift restore point from before the update. Save recent work before rolling back. If Arch cannot boot, use a live system with access to your backup drive."],
+        rebuild: ["Rebuild on a new disk", "Use a rescue USB, your backup drive, and a separately stored repository password. Keep a copy of the instructions and your machine’s restore guide somewhere you can reach if this PC fails."]
+    })
+    readonly property var selectedHelp: root.helpTopics[root.helpTopic] || null
 
     focus: true
 
@@ -180,25 +194,27 @@ Item {
     }
 
     function displayOverallLabel() {
-        return root.stateContractError.length > 0
-            ? "Incompatible"
-            : (root.protectionState.overall.label || "Checking")
+        if (root.stateContractError.length > 0) return "Incompatible"
+        if (root.setupNeeded) return "Setup needed"
+        return root.protectionState.overall.label === "Protected" ? "Backups current"
+            : root.protectionState.overall.label || "Checking"
     }
 
     function displayOverallSummary() {
         if (root.stateContractError.length > 0) return root.stateContractError
+        if (root.protectionState.setup_status === "service-unavailable") return "The Backup & Recovery system service is missing or disabled."
+        if (root.protectionState.setup_status === "state-missing") return "The system service is installed. Verify the setup and refresh the backup state."
         return root.protectionState.overall.summary || "System protection & disaster recovery"
     }
 
     function switchPage(index) {
         const next = Math.max(0, Math.min(root.pages.length - 1, index))
-        if (next === root.selectedPage || root.pageTransitioning)
-            return
-
-        root.previousPage = root.selectedPage
-        root.pageDirection = next > root.previousPage ? 1 : -1
+        if (next === root.selectedPage) return
         root.selectedPage = next
-        root.pageTransitioning = true
+        if (pageOutAnimation.running) return
+
+        pageInAnimation.stop()
+        root.pageDirection = next > root.activePage ? 1 : -1
         pageOutAnimation.restart()
     }
 
@@ -279,13 +295,12 @@ Item {
     }
 
     function currentOperationAction() {
-        return String(root.protectionState.current_action || root.currentOperation.action || root.lastRequestedAction || "")
+        return String(root.protectionState.current_action || (root.actionPending ? root.lastRequestedAction : root.currentOperation.action) || "")
     }
 
     function actionButtonLabel(name, normalLabel) {
-        return root.currentOperationAction() === name && root.globallyBusy
-            ? `${root.actionLabel(name)} running`
-            : normalLabel
+        if (root.currentOperationAction() !== name || !root.globallyBusy) return normalLabel
+        return root.actionPending && !root.requestedActionStarted ? "Queued…" : `${root.actionLabel(name)} running`
     }
 
     function requestAction(name) {
@@ -302,11 +317,15 @@ Item {
             return
         }
         root.lastRequestedAction = name
+        root.lastActionError = ""
         root.actionPending = true
-        root.actionWaitTicks = 0
+        root.submittedActionUsec = 0
+        root.submittedBootId = ""
+        root.requestedActionStarted = false
         actionProc.command = [root.helperPath, "action", name]
         actionProc.running = true
         actionPollTimer.start()
+        actionEvidenceTimer.restart()
     }
 
     function confirm(name, title, detail) {
@@ -337,22 +356,47 @@ Item {
         return actions[name] || ({})
     }
 
-    function finishPendingActionIfReady() {
-        if (!root.actionPending) return
-        root.actionWaitTicks += 1
-        if (root.protectionState.action_running) return
-        if (root.actionWaitTicks < 2) return
-
-        const item = root.actionState(root.lastRequestedAction)
-        const failed = item.result && item.result !== "success"
-        root.toastError = failed
-        root.toastMessage = failed
-            ? `${root.actionLabel(root.lastRequestedAction)} failed · open the relevant page for status`
-            : `${root.actionLabel(root.lastRequestedAction)} completed`
+    function finishAction(message, isError) {
+        root.lastActionError = isError ? message : ""
+        root.toastError = isError
+        root.toastMessage = message
         toastTimer.restart()
         root.actionPending = false
-        actionPollTimer.stop()
-        root.refresh(true)
+        actionEvidenceTimer.stop()
+        if (!root.protectionState.action_running) actionPollTimer.stop()
+    }
+
+    function finishPendingActionIfReady() {
+        if (!root.actionPending || root.submittedActionUsec <= 0) return
+        const item = root.actionState(root.lastRequestedAction)
+        const label = root.actionLabel(root.lastRequestedAction)
+        const outcome = item.outcome || ({})
+        if (root.submittedBootId && outcome.boot_id === root.submittedBootId
+            && outcome.action === root.lastRequestedAction && Number(outcome.started_usec || 0) >= root.submittedActionUsec
+            && ["success", "failed"].includes(outcome.state)) {
+            const succeeded = outcome.state === "success"
+            root.finishAction(outcome.message || `${label} ${succeeded ? "completed" : "failed"}`, !succeeded)
+            return
+        }
+        const started = Number(item.exec_started_usec || 0)
+        if (item.load_state !== "loaded" || started < root.submittedActionUsec) return
+
+        root.requestedActionStarted = true
+        if (["active", "activating", "deactivating", "reloading"].includes(item.active_state)) {
+            actionEvidenceTimer.restart()
+            return
+        }
+        if (!["inactive", "failed"].includes(item.active_state) || Number(item.exec_finished_usec || 0) < started) return
+        if (!item.result || item.result === "unknown" || item.exec_main_code === undefined) return
+
+        const succeeded = item.active_state === "inactive" && item.result === "success"
+            && item.exec_main_code === 1 && item.exec_main_status === 0
+        const op = root.currentOperation
+        const opStarted = Number(op.started_usec || 0)
+        const detail = op.action === root.lastRequestedAction && opStarted >= started
+            && opStarted <= Number(item.exec_finished_usec) && op.state === (succeeded ? "success" : "failed")
+            ? op.message : ""
+        root.finishAction(detail || (succeeded ? `${label} completed` : `${label} failed · ${item.result}`), !succeeded)
     }
 
     function ageText(value) {
@@ -444,12 +488,47 @@ Item {
 
     function markerText(marker) {
         if (!marker || marker.known !== true) return "Not verified"
-        return marker.ok === true ? "Verified" : "Failed"
+        if (marker.provenance_state === "identity-mismatch") return "Different repository"
+        if (marker.ok !== true) return "Failed"
+        if (marker.provenance_state === "superseded") return "Passed on older snapshot"
+        if (marker.provenance_state === "unknown") return "Passed · identity unverified"
+        return marker.fresh === true ? "Passed" : "Passed · check due"
     }
 
     function markerState(marker) {
         if (!marker || marker.known !== true) return "neutral"
-        return marker.ok === true ? "active" : "danger"
+        if (marker.provenance_state === "identity-mismatch") return "neutral"
+        if (marker.ok !== true) return "danger"
+        return marker.fresh === true ? "active" : "neutral"
+    }
+
+    function repositoryCheckDetail() {
+        const check = root.protectionState.restic.check || ({})
+        if (!check.known) return "No check recorded"
+        const subset = /^structural\+data-subset-(\d+\/\d+)$/.exec(check.verification_mode || "")
+        const scope = subset ? `Data subset ${subset[1]}`
+            : check.verification_mode === "structural" ? "Structure only" : "Scope unrecorded"
+        return `${scope} · ${root.ageText(check.time)}`
+    }
+
+    function scheduleDate(value) {
+        if (!value || value === "n/a") return "Unavailable"
+        // systemctl prints a localized weekday and a timezone abbreviation.
+        return String(value)
+    }
+
+    function backupAttemptText() {
+        const service = root.protectionState.restic.service || ({})
+        if (service.ActiveState === "activating" || service.ActiveState === "active") return "Running"
+        if (service.ConditionResult === "no" && service.ConditionTimestamp && service.ConditionTimestamp !== "n/a")
+            return `Skipped · a start condition was unmet · ${root.scheduleDate(service.ConditionTimestamp)}`
+        const lastJob = root.protectionState.restic.last_job || ({})
+        if (lastJob.time) {
+            const results = {completed: "Completed", skipped: "Skipped", failed: "Failed", unconfirmed: "Unconfirmed"}
+            return `${results[lastJob.status] || "Unknown"} · ${root.ageText(lastJob.time)}`
+        }
+        if (!service.ExecMainExitTimestamp || service.ExecMainExitTimestamp === "n/a") return "Outcome unavailable"
+        return `${service.Result === "success" && service.ExecMainCode === "1" && service.ExecMainStatus === "0" ? "Completed" : service.Result || "Unknown"} · ${root.scheduleDate(service.ExecMainExitTimestamp)}`
     }
 
     function latestSmartTestText() {
@@ -531,6 +610,16 @@ Item {
         Quickshell.execDetached([Quickshell.shellPath("scripts/system/nyvorel-app-launch"), "--", ...["xdg-open", root.protectionState.recovery.restore_doc]])
     }
 
+    function showHelp(topic) {
+        root.helpTopic = topic
+        root.helpOpen = true
+    }
+
+    function openRecoveryInstructions() {
+        Quickshell.execDetached([Quickshell.shellPath("scripts/system/nyvorel-app-launch"), "--", "xdg-open",
+            Quickshell.shellPath("modules/nyvorel/backupRecovery/RECOVERY.md")])
+    }
+
     Process {
         id: snapshotProc
         stdout: StdioCollector {
@@ -591,19 +680,15 @@ Item {
             onStreamFinished: {
                 try {
                     const data = JSON.parse(text)
-                    if (!data.ok) {
-                        root.actionPending = false
-                        actionPollTimer.stop()
-                        root.toastError = true
-                        root.toastMessage = data.message || "Action rejected"
-                        toastTimer.restart()
+                    if (!data.ok || !data.accepted) root.finishAction(data.message || "Action rejected", true)
+                    else {
+                        root.submittedActionUsec = Number(data.submitted_usec || 0)
+                        root.submittedBootId = String(data.boot_id || "")
+                        actionEvidenceTimer.restart()
+                        root.refresh(false, true)
                     }
                 } catch (e) {
-                    root.actionPending = false
-                    actionPollTimer.stop()
-                    root.toastError = true
-                    root.toastMessage = "Action response could not be parsed"
-                    toastTimer.restart()
+                    root.finishAction("Action response could not be parsed", true)
                 }
             }
         }
@@ -659,8 +744,13 @@ Item {
         onTriggered: root.refresh(false, true)
     }
     Timer {
+        id: actionEvidenceTimer
+        interval: 45000
+        onTriggered: root.finishAction(`${root.actionLabel(root.lastRequestedAction)} outcome could not be confirmed. Check Activity before retrying.`, true)
+    }
+    Timer {
         id: toastTimer
-        interval: 3600
+        interval: root.toastError ? 7500 : 4500
         repeat: false
         onTriggered: root.toastMessage = ""
     }
@@ -1325,7 +1415,8 @@ Item {
                     active: root.helpOpen
                     onClicked: {
                         root.confirmOpen = false
-                        root.helpOpen = !root.helpOpen
+                        if (root.helpOpen) root.helpOpen = false
+                        else root.showHelp("")
                     }
                 }
                 HeaderButton {
@@ -1353,9 +1444,9 @@ Item {
                 Layout.topMargin: visible ? 8 : 0
                 visible: root.globallyBusy
                 actionName: root.actionLabel(root.currentOperationAction())
-                phaseText: root.currentOperation.phase || "Operation running"
-                metaText: root.operationMetaText()
-                percent: root.operationPercent()
+                phaseText: root.actionPending && !root.requestedActionStarted ? "Waiting for the service to start" : root.currentOperation.phase || "Operation running"
+                metaText: root.actionPending && !root.requestedActionStarted ? "" : root.operationMetaText()
+                percent: root.actionPending && !root.requestedActionStarted ? -1 : root.operationPercent()
             }
 
             RowLayout {
@@ -1483,7 +1574,6 @@ Item {
                                 duration: 420
                             }
 
-                            onFinished: root.pageTransitioning = false
                         }
 
                         Loader {
@@ -1523,10 +1613,10 @@ Item {
         implicitHeight: helpColumn.implicitHeight + 36
         z: 80
         radius: Appearance.radius.modal
-        color: Appearance.colors.colLayer1Base
+        color: root.popupSurface
         focus: visible
         Accessible.role: Accessible.Dialog
-        Accessible.name: "Protection layers"
+        Accessible.name: root.selectedHelp ? root.selectedHelp[0] : "Protection layers"
         Keys.onPressed: event => {
             if (event.key === Qt.Key_Escape) {
                 root.helpOpen = false
@@ -1544,7 +1634,7 @@ Item {
                 Layout.fillWidth: true
                 StyledText {
                     Layout.fillWidth: true
-                    text: "Protection layers"
+                    text: root.selectedHelp ? root.selectedHelp[0] : "Protection layers"
                     color: Appearance.colors.colOnLayer1
                     font.family: Appearance.font.family.title
                     font.pixelSize: Appearance.font.pixelSize.normal
@@ -1559,16 +1649,17 @@ Item {
             }
             StyledText {
                 Layout.fillWidth: true
-                text: "Timeshift rolls the Arch system back. Restic is the encrypted disaster backup. Git tracks personal configuration. etckeeper tracks /etc. Recovery manifests and RESTORE.md describe a full rebuild."
+                text: root.selectedHelp ? root.selectedHelp[1] : "Timeshift restores system files. Restic keeps encrypted copies of the paths you back up. Git and etckeeper track configuration. The rebuild guide explains how to put these together on a new disk."
                 color: Appearance.colors.colSubtext
                 font.pixelSize: Appearance.font.pixelSize.small
                 wrapMode: Text.WordWrap
             }
             Rectangle {
+                visible: root.selectedHelp === null
                 Layout.fillWidth: true
                 implicitHeight: helpRows.implicitHeight + 20
                 radius: Appearance.radius.card
-                color: Appearance.colors.colLayer2Base
+                color: root.popupRaisedSurface
                 ColumnLayout {
                     id: helpRows
                     anchors.fill: parent
@@ -1579,6 +1670,26 @@ Item {
                     InfoRow { label: "Dotfiles Git"; value: "Personal config history" }
                     InfoRow { label: "etckeeper"; value: "/etc history" }
                     InfoRow { label: "Recovery guide"; value: "Full disaster rebuild" }
+                }
+            }
+            Flow {
+                visible: root.selectedHelp !== null
+                Layout.fillWidth: true
+                spacing: 6
+                SmallButton {
+                    iconName: "menu_book"
+                    label: "Open instructions"
+                    emphasized: true
+                    onClicked: root.openRecoveryInstructions()
+                }
+                SmallButton {
+                    visible: root.helpTopic === "files" || root.helpTopic === "rollback"
+                    iconName: "history"
+                    label: root.helpTopic === "files" ? "View snapshots" : "View restore points"
+                    onClicked: {
+                        root.helpOpen = false
+                        root.switchPage(root.helpTopic === "files" ? 1 : 2)
+                    }
                 }
             }
         }
@@ -1592,7 +1703,7 @@ Item {
         implicitHeight: confirmColumn.implicitHeight + 36
         z: 90
         radius: Appearance.radius.modal
-        color: Appearance.colors.colLayer1Base
+        color: root.popupSurface
         focus: visible
         Accessible.role: Accessible.Dialog
         Accessible.name: root.confirmTitle || "Confirm action"
@@ -1653,13 +1764,14 @@ Item {
         anchors.bottom: modal.bottom
         anchors.bottomMargin: 16
         width: Math.min(520, modal.width - 60)
-        implicitHeight: 44
+        implicitHeight: Math.max(44, toastContent.implicitHeight + 18)
         z: 100
         radius: Appearance.radius.control
-        color: root.toastError ? Appearance.colors.colErrorContainer : Appearance.colors.colLayer1Base
+        color: root.toastError ? ColorUtils.applyAlpha(Appearance.colors.colErrorContainer, 1) : root.popupSurface
         border.width: 1
         border.color: root.toastError ? Appearance.colors.colError : Appearance.colors.colLayer0Border
         RowLayout {
+            id: toastContent
             anchors.fill: parent
             anchors.leftMargin: 11
             anchors.rightMargin: 11
@@ -1672,8 +1784,11 @@ Item {
             StyledText {
                 Layout.fillWidth: true
                 text: root.toastMessage
+                textFormat: Text.PlainText
                 color: root.toastError ? Appearance.colors.colOnErrorContainer : Appearance.colors.colOnLayer1
                 font.pixelSize: Appearance.font.pixelSize.small
+                wrapMode: Text.Wrap
+                maximumLineCount: 3
                 elide: Text.ElideRight
             }
         }
@@ -1699,9 +1814,11 @@ Item {
                     width: overviewScroll.availableWidth
                     spacing: 10
 
-                    RowLayout {
+                    GridLayout {
                         Layout.fillWidth: true
-                        spacing: 8
+                        columns: width >= 760 ? 4 : width >= 390 ? 2 : 1
+                        rowSpacing: 8
+                        columnSpacing: 8
                         Metric {
                             iconName: "encrypted"
                             value: root.latestBackupText()
@@ -1734,14 +1851,21 @@ Item {
                             value: `${root.recoveryReady()} / ${root.recoveryTotal()}`
                             label: "Core recovery"
                             subtitle: root.recoveryReady() === root.recoveryTotal() ? "Core recovery ready" : "Preparedness items remain"
-                            state: root.recoveryReady() >= Math.max(1, root.recoveryTotal() - 1) ? "active" : "neutral"
+                            state: root.recoveryReady() === root.recoveryTotal() ? "active" : "neutral"
                         }
                     }
 
-                    Section { title: "Next action"; iconName: "bolt" }
-                    RowLayout {
+                    Section { title: "Actions"; iconName: "bolt" }
+                    Flow {
                         Layout.fillWidth: true
                         spacing: 6
+                        SmallButton {
+                            visible: root.setupNeeded
+                            iconName: "build"
+                            label: "Set up backup"
+                            emphasized: true
+                            onClicked: root.showHelp("setup")
+                        }
                         SmallButton {
                             visible: root.protectionState.disk.connected && !root.protectionState.disk.mounted
                             iconName: "drive_file_move"
@@ -1761,25 +1885,33 @@ Item {
                         SmallButton {
                             visible: root.trustedMount()
                             iconName: "restore"
-                            label: "Restore point"
+                            label: "Create restore point"
                             enabled: !root.globallyBusy
                             onClicked: root.requestAction("timeshift")
                         }
                         SmallButton {
                             visible: root.trustedMount()
                             iconName: "verified"
-                            label: "Check repository + data"
+                            label: "Check repository"
                             enabled: !root.globallyBusy
                             onClicked: root.requestAction("restic-check")
                         }
-                        Item { Layout.fillWidth: true }
                         SmallButton {
                             visible: root.trustedMount()
                             iconName: "eject"
                             label: "Safely unmount"
                             enabled: !root.globallyBusy
-                            onClicked: root.confirm("eject", "Safely unmount backup HDD", "Running backup, restore-test, manifest, or repository-check operations must be finished first. The filesystem will be synced and unmounted; after success it is safe to disconnect the drive.")
+                            onClicked: root.confirm("eject", "Safely unmount backup HDD", "The filesystem will be synced and unmounted. Active backup or verification jobs will block this action.")
                         }
+                    }
+
+                    StyledText {
+                        visible: root.lastActionError.length > 0
+                        Layout.fillWidth: true
+                        text: root.lastActionError
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        color: Appearance.colors.colError
                     }
 
                     Section {
@@ -1851,8 +1983,14 @@ Item {
                         }
                     }
 
-                    Section { title: "Core recovery"; detail: `${root.recoveryReady()}/${root.recoveryTotal()}`; iconName: "health_and_safety" }
+                    Section {
+                        visible: root.recoveryChecks().length > 0
+                        title: "Core recovery"
+                        detail: `${root.recoveryReady()}/${root.recoveryTotal()}`
+                        iconName: "health_and_safety"
+                    }
                     Rectangle {
+                        visible: root.recoveryChecks().length > 0
                         Layout.fillWidth: true
                         implicitHeight: readinessColumn.implicitHeight + 18
                         radius: Appearance.radius.card
@@ -1932,24 +2070,16 @@ Item {
                                 : root.protectionState.restic.availability === "live" && Number(root.protectionState.restic.count) === 0 ? "danger" : "neutral"
                         }
                         Metric {
-                            iconName: "schedule"
-                            value: root.protectionState.restic.timer.ActiveState === "active" ? "Enabled" : "Needs review"
-                            label: "Daily backup"
-                            subtitle: "Systemd timer"
-                            state: root.protectionState.restic.timer.ActiveState === "active" ? "active" : "neutral"
-                        }
-                        Metric {
                             iconName: "verified"
                             value: root.markerText(root.protectionState.restic.check)
                             label: "Repository check"
-                            subtitle: root.protectionState.restic.check && root.protectionState.restic.check.known
-                                ? root.ageText(root.protectionState.restic.check.time) : "No Recovery Center check recorded"
+                            subtitle: root.repositoryCheckDetail()
                             state: root.markerState(root.protectionState.restic.check)
                         }
                     }
 
                     Section { title: "Actions"; iconName: "bolt" }
-                    RowLayout {
+                    Flow {
                         Layout.fillWidth: true
                         spacing: 6
                         SmallButton {
@@ -1963,7 +2093,7 @@ Item {
                         SmallButton {
                             visible: root.trustedMount()
                             iconName: "verified"
-                            label: "Check repository + data"
+                            label: "Check repository"
                             enabled: !root.globallyBusy
                             onClicked: root.requestAction("restic-check")
                         }
@@ -1982,7 +2112,33 @@ Item {
                             enabled: !root.globallyBusy
                             onClicked: root.confirm("eject", "Safely unmount backup HDD", "The filesystem will be synced and unmounted. Active backup or verification jobs will block this action.")
                         }
-                        Item { Layout.fillWidth: true }
+                    }
+
+                    Section { title: "Schedule"; iconName: "schedule" }
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: scheduleRows.implicitHeight + 22
+                        radius: Appearance.radius.card
+                        color: Appearance.colors.colLayer1Base
+                        border.width: 1
+                        border.color: Appearance.colors.colLayer0Border
+                        ColumnLayout {
+                            id: scheduleRows
+                            anchors.fill: parent
+                            anchors.margins: 11
+                            spacing: 7
+                            InfoRow {
+                                label: "Last snapshot"
+                                value: root.protectionState.restic.latest ? `${root.ageText(root.protectionState.restic.latest.time)} · ${root.domainFreshness(root.protectionState.restic)}` : "Unavailable"
+                            }
+                            InfoRow { label: "Last timer trigger"; value: root.scheduleDate(root.protectionState.restic.timer.LastTriggerUSec) }
+                            InfoRow { label: "Last service outcome"; value: root.backupAttemptText() }
+                            InfoRow {
+                                label: "Next scheduled run"
+                                value: root.protectionState.restic.timer.ActiveState === "active"
+                                    ? root.scheduleDate(root.protectionState.restic.timer.NextElapseUSecRealtime) : "Timer inactive or unavailable"
+                            }
+                        }
                     }
 
                     Section {
@@ -2489,7 +2645,7 @@ Item {
             spacing: 9
             Heading {
                 title: "Recovery"
-                subtitle: "Core disaster-recovery readiness, resilience recommendations, manifests, and the rebuild guide."
+                subtitle: "Restore files, roll back an update, or prepare to rebuild Arch."
                 meta: `${root.recoveryReady()}/${root.recoveryTotal()} core ready`
             }
             ScrollView {
@@ -2502,8 +2658,42 @@ Item {
                     width: recoveryScroll.availableWidth
                     spacing: 10
 
-                    Section { title: "Core recovery"; detail: `${root.recoveryReady()}/${root.recoveryTotal()}`; iconName: "checklist" }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        SmallButton {
+                            iconName: "folder_open"
+                            label: "Recover files"
+                            emphasized: true
+                            onClicked: root.showHelp("files")
+                        }
+                        SmallButton {
+                            iconName: "restore"
+                            label: "Roll back an update"
+                            onClicked: root.showHelp("rollback")
+                        }
+                        SmallButton {
+                            iconName: "hard_drive"
+                            label: "Rebuild on a new disk"
+                            onClicked: root.showHelp("rebuild")
+                        }
+                    }
+
+                    InfoRow {
+                        label: "Last file restore test"
+                        value: root.protectionState.restic.restore_test?.known === true
+                            ? `${root.markerText(root.protectionState.restic.restore_test)} · ${root.ageText(root.protectionState.restic.restore_test.time)}`
+                            : "No test recorded"
+                    }
+
+                    Section {
+                        visible: root.recoveryChecks().length > 0
+                        title: "Core recovery"
+                        detail: `${root.recoveryReady()}/${root.recoveryTotal()}`
+                        iconName: "checklist"
+                    }
                     Rectangle {
+                        visible: root.recoveryChecks().length > 0
                         Layout.fillWidth: true
                         implicitHeight: recoveryChecksColumn.implicitHeight + 18
                         radius: Appearance.radius.card
@@ -2522,8 +2712,13 @@ Item {
                         }
                     }
 
-                    Section { title: "Resilience"; iconName: "shield" }
+                    Section {
+                        visible: (root.protectionState.recovery.resilience_checks || []).length > 0
+                        title: "Resilience"
+                        iconName: "shield"
+                    }
                     Rectangle {
+                        visible: (root.protectionState.recovery.resilience_checks || []).length > 0
                         Layout.fillWidth: true
                         implicitHeight: resilienceColumn.implicitHeight + 18
                         radius: Appearance.radius.card
@@ -2542,15 +2737,20 @@ Item {
                         }
                     }
 
-                    Section { title: "Verification actions"; iconName: "verified" }
+                    Section {
+                        visible: root.trustedMount() || (root.protectionState.disk.connected && !root.protectionState.disk.mounted)
+                        title: "Verification actions"
+                        iconName: "verified"
+                    }
                     RowLayout {
+                        visible: root.trustedMount() || (root.protectionState.disk.connected && !root.protectionState.disk.mounted)
                         Layout.fillWidth: true
                         spacing: 6
                         SmallButton {
                             visible: root.trustedMount()
                             iconName: "verified"
-                            label: "Verify restore"
-                            emphasized: root.protectionState.restic.restore_test && root.protectionState.restic.restore_test.ok !== true
+                            label: "Test restoring one file"
+                            emphasized: root.protectionState.restic.restore_test?.fresh !== true
                             enabled: !root.globallyBusy
                             onClicked: root.requestAction("restore-test")
                         }

@@ -52,21 +52,25 @@ def main():
             compare(*outputs, clock_fields=clock_fields)
             return outputs
 
-        step("contract")
+        _, native_contract = step("contract")
         step("snapshot-cache")
         for state in (
             {"schema_version": "bad", "ui_contract": "2.4.1"},
             {"schema_version": 3, "ui_contract": "2.4.1"},
             {"schema_version": 2, "ui_contract": "old"},
             {"schema_version": 2, "ui_contract": "2.4.1", "generated_at": "bad"},
-            {"schema_version": 2, "ui_contract": "2.4.1", "generation": 42,
-             "generated_at": 0, "backend_revision": "old", "opaque": {"keep": ["exact", 1]}},
         ):
             for profile in profiles:
                 path = profile / ".local/state/nyvorel/arch-remote/runtime-state.json"
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(json.dumps(state), encoding="utf-8")
             step("snapshot-cache")
+        path = profiles[1] / ".local/state/nyvorel/arch-remote/runtime-state.json"
+        base = {"schema_version": 2, "ui_contract": "2.4.1", "generation": 42}
+        path.write_text(json.dumps({**base, "generated_at": 0, "backend_revision": "old"}))
+        assert run(RUST, profiles[1], "snapshot-cache")["state"] == "cache-revision-mismatch"
+        path.write_text(json.dumps({**base, "generated_at": 0, "backend_revision": native_contract["backend_revision"]}))
+        assert run(RUST, profiles[1], "snapshot-cache")["state"] == "cache-expired"
         step("operation-status")
         step("operation-status", "another")
         operations = (

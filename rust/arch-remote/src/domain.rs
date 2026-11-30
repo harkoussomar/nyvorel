@@ -128,6 +128,7 @@ pub fn compute(input: Value) -> Option<Value> {
     let graphical = input.get("graphical")?;
     let ssh_policy = input.get("ssh")?;
     let security = input.get("wayvnc_security")?;
+    let listener_check_failed = exposure["listener_evidence"]["available"] == false;
 
     let mut ssh = services.get("sshd")?.clone();
     let ssh_listeners = service_listeners(exposure, 22);
@@ -140,6 +141,8 @@ pub fn compute(input: Value) -> Option<Value> {
         && yes(&ssh_policy["secure"]);
     let ssh_reason = if !ssh_running {
         "sshd is not running"
+    } else if listener_check_failed {
+        "running; local listener check unavailable"
     } else if ssh_listeners.is_empty() {
         "sshd is running but no port 22 listener was detected"
     } else if !yes(&ssh_policy["effective_verified"]) {
@@ -147,7 +150,11 @@ pub fn compute(input: Value) -> Option<Value> {
     } else if !yes(&ssh_policy["secure"]) {
         "running; effective SSH policy does not match the hardened expectation"
     } else {
-        "port 22 listening; effective key-only policy verified"
+        if ssh_policy["configuration_context"].is_object() {
+            "port 22 listening; key-only configuration checked"
+        } else {
+            "port 22 listening; effective key-only policy verified"
+        }
     };
     ssh = finish(
         ssh,
@@ -206,6 +213,8 @@ pub fn compute(input: Value) -> Option<Value> {
         && yes(&tailscale["serve"]["upstream_reachable"]);
     let share_reason = if !share_running {
         "intentionally off".into()
+    } else if listener_check_failed {
+        "running; local listener check unavailable".into()
     } else if !listener_ok {
         "running but expected 127.0.0.1:8000 listener is missing or unsafe".into()
     } else if !owner_ok {
@@ -275,6 +284,8 @@ pub fn compute(input: Value) -> Option<Value> {
         }
     } else if !graphical_ready {
         "running but no active Wayland/Hyprland session is available".into()
+    } else if listener_check_failed {
+        "running; local listener check unavailable".into()
     } else if !listener_ok {
         "running but expected Tailscale-only :5900 listener is missing".into()
     } else if !owner_ok {

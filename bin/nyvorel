@@ -41,6 +41,7 @@ Usage:
   nyvorel welcome [--no-session] [--home PATH] [--json]
   nyvorel update [options]
   nyvorel settings
+  nyvorel remote [status|operation|share-on|share-off|desktop-on|desktop-off|lockdown]
   nyvorel session [--check]
   nyvorel install [options]       # package mode
   nyvorel uninstall [options]     # package mode
@@ -55,6 +56,7 @@ Commands:
   welcome     Guided read-only first-run checks and next steps.
   update      Update user materialization. Package mode never mutates /usr.
   settings    Open Nyvorel Settings.
+  remote      Check and control Arch Remote services.
   session     Start Hyprland with Nyvorel's configuration, or check readiness.
   install     Materialize/sync packaged Nyvorel into the current user HOME.
   uninstall   Recover/remove user materialization; package files stay pacman-owned.
@@ -109,6 +111,20 @@ case "${1:-help}" in
   settings)
     shift
     exec "$HELPER_DIR/nyvorel-settings" "$@"
+    ;;
+  remote)
+    shift
+    if (( PACKAGE_MODE )); then
+      backend="$PACKAGE_SHARE_ROOT/quickshell/scripts/system/nyvorel-arch-remote"
+    else
+      backend="${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/nyvorel/scripts/system/nyvorel-arch-remote"
+      [[ -x "$backend" ]] || backend="$HOME/.config/quickshell/nyvorel/scripts/system/nyvorel-arch-remote"
+    fi
+    if [[ ! -x "$backend" ]]; then
+      printf '%s\n' 'Arch Remote is unavailable. Run the Nyvorel install or update.' >&2
+      exit 127
+    fi
+    exec "$backend" cli "$@"
     ;;
   session)
     shift

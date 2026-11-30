@@ -4,9 +4,9 @@ The Backup & Recovery panel launches the on-demand `nyvorel-backup-recovery`
 Rust binary. It emits the existing JSON contract (`schema_version: 2`,
 `ui_contract: 1.6.0`) and exits after every request. The separate
 `nyvorel-backup-recovery-root` Rust binary handles the systemd state collector
-and privileged actions. Both are one-shot processes, with no idle resident
-memory. The QML panel asks systemd to start allowlisted services; it never
-runs privileged operations directly.
+and privileged actions. The QML panel asks systemd to start allowlisted
+services. The collector and desktop client exit after each request. A storage
+guard runs only while the Restic backup or maintenance unit needs it.
 
 Build and verify without starting real backup actions:
 
@@ -28,5 +28,12 @@ After building the release binary, `deploy_system.py install` switches the ten
 system services to the Rust root helper. It snapshots the prior commands and
 automatically restores them if the state collector fails its live contract
 check. Run `deploy_system.py rollback SNAPSHOT` as root to undo the switch.
+On this migration, loaded Restic units get a systemd storage guard. Its lock
+coordinates scheduled backup and maintenance with the panel’s storage actions.
+It requires the configured backup filesystem to be mounted with the expected
+UUID before work begins. The existing Restic commands, timer schedules, and
+repository settings remain in their original units. Rebuild the desktop helper
+when deploying the system helper so the panel can match saved job outcomes to
+new requests.
 The previous Python service files remain inert in `/usr/local/lib/backup-recovery`
 until the Rust services have been exercised with a connected backup disk.

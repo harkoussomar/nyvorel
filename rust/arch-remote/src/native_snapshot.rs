@@ -10,8 +10,8 @@ use url::Url;
 
 use crate::{
     atomic_json, exposure, find_exe, graphical, hardening, home, host, integrity, interfaces,
-    listeners, live_derive, now, pair_support, power, read_json, serve_funnel, services,
-    ssh_evidence, ssh_policy, tailscale, wayvnc_security, Flock, REVISION, UI_CONTRACT,
+    listeners, live_derive, now, pair_support, phone_selection, power, read_json, serve_funnel,
+    services, ssh_evidence, ssh_policy, wayvnc_security, Flock, REVISION, UI_CONTRACT,
 };
 
 fn state_dir() -> PathBuf {
@@ -30,7 +30,7 @@ fn error(message: &str) -> Value {
     json!({"error": true, "message": message})
 }
 
-fn user() -> String {
+pub fn user() -> String {
     std::env::var("USER")
         .ok()
         .filter(|value| !value.is_empty())
@@ -116,11 +116,11 @@ fn probe_local(url: &str) -> Value {
 }
 
 fn current_tailnet() -> Value {
-    let mut result = tailscale::run();
+    let mut result = phone_selection::collect();
     let binary = find_exe("tailscale")
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut serve = serve_funnel::run(&binary);
+    let mut serve = serve_funnel::collect(&binary);
     let upstream = serve["serve"]["upstream"].as_str().unwrap_or("");
     if !upstream.is_empty() {
         let probe = probe_local(upstream);
@@ -140,13 +140,14 @@ fn current_tailnet() -> Value {
     result
 }
 
-fn slow(force: bool) -> Value {
+fn slow(force: bool, tailnet: &Value) -> Value {
     let path = cache_dir().join("slow-state.json");
+    let ssh = ssh_policy::run(tailnet, &user());
     if private_dir(&cache_dir()) && !force {
         if let Some(mut cached) = read_json(&path) {
             let age = now() - cached["checked_at"].as_f64().unwrap_or(0.0);
             if cached.is_object() && (0.0..90.0).contains(&age) {
-                cached["ssh"] = ssh_policy::run();
+                cached["ssh"] = ssh;
                 return cached;
             }
         }
@@ -154,8 +155,8 @@ fn slow(force: bool) -> Value {
     let interface_state = interfaces::run();
     let items = interface_state.as_array().cloned().unwrap_or_default();
     let power_state = power::collect(&items);
-    let ssh_evidence = ssh_evidence::run("/etc/ssh/ssh_host_ed25519_key.pub");
-    let value = json!({"checked_at": now(), "ssh": ssh_policy::run(),
+    let ssh_evidence = ssh_evidence::collect("/etc/ssh/ssh_host_ed25519_key.pub", &user());
+    let value = json!({"checked_at": now(), "ssh": ssh,
         "ssh_host_fingerprint": ssh_evidence["fingerprint"], "ssh_auth": ssh_evidence["auth"],
         "interfaces": interface_state, "wake": power_state["wake"],
         "linger": power_state["linger"], "lid": power_state["lid"]});
@@ -170,10 +171,13 @@ fn next_generation() -> Option<u64> {
     }
     let _lock = Flock::acquire(&directory.join(".state.lock")).ok()?;
     let path = directory.join("generation.json");
+    let published = read_json(&directory.join("runtime-state.json"))
+        .and_then(|value| value["generation"].as_u64())
+        .unwrap_or_default();
     let previous = read_json(&path)
         .and_then(|value| value["generation"].as_u64())
         .unwrap_or(0);
-    let next = previous.saturating_add(1);
+    let next = previous.max(published).checked_add(1)?;
     atomic_json(&path, &json!({"generation": next, "updated_at": now()})).ok()?;
     Some(next)
 }
@@ -185,25 +189,30 @@ pub fn collect(force: bool) -> Value {
     };
     let raw_services = services::run();
     let tailnet = current_tailnet();
-    let listener_state = listeners::run(
+    let listener_result = listeners::collect(
         tailnet["ipv4"].as_str().unwrap_or(""),
         tailnet["ipv6"].as_str().unwrap_or(""),
     );
-    let Some(exposure_state) =
+    let (listener_state, listener_evidence) = match listener_result {
+        Ok(state) => (state, json!({"available": true, "message": ""})),
+        Err(message) => (json!([]), json!({"available": false, "message": message})),
+    };
+    let Some(mut exposure_state) =
         exposure::compute(json!({"listeners": listener_state, "tailscale": tailnet}))
     else {
         return error("Could not classify listener exposure.");
     };
+    exposure_state["listener_evidence"] = listener_evidence;
     let host_state = host::run();
     let graphical_state = graphical::run();
-    let slow_state = slow(force);
+    let slow_state = slow(force, &tailnet);
     let base = home().join(".config");
     let wayvnc_config = base.join("wayvnc/arch-remote.conf");
     let wayvnc_launcher = home().join(".local/bin/wayvnc-remote");
     let wayvnc_dropin =
         base.join("systemd/user/wayvnc-remote.service.d/99-arch-remote-security.conf");
     let manifest = state_dir().join("deployment.json");
-    let wayvnc_security_state = wayvnc_security::run(
+    let wayvnc_security_state = wayvnc_security::collect(
         &wayvnc_config.to_string_lossy(),
         &base
             .join("wayvnc/arch-remote-tls-key.pem")
@@ -269,8 +278,15 @@ pub fn run(full: bool) -> Value {
     {
         return error("Derived live state failed contract checks.");
     }
-    if atomic_json(&activity_path, events).is_err()
-        || atomic_json(&directory.join("runtime-state.json"), state).is_err()
+    let snapshot_path = directory.join("runtime-state.json");
+    let published = read_json(&snapshot_path)
+        .and_then(|value| value["generation"].as_u64())
+        .unwrap_or_default();
+    if state["generation"]
+        .as_u64()
+        .is_some_and(|generation| generation > published)
+        && (atomic_json(&activity_path, events).is_err()
+            || atomic_json(&snapshot_path, state).is_err())
     {
         return error("Could not persist Arch Remote state.");
     }

@@ -18,6 +18,10 @@ fn main() {
             }
         }
         "" => Err("Action required.".into()),
+        "hold-scheduled-storage" if unsafe { libc::geteuid() } == 0 => {
+            actions::hold_scheduled_storage(&paths)
+        }
+        "record-restic-job" if unsafe { libc::geteuid() } == 0 => actions::record_restic_job(&paths),
         _ => {
             if unsafe { libc::geteuid() } != 0 {
                 Err("This helper must run as root.".into())

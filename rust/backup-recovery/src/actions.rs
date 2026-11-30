@@ -1,7 +1,8 @@
 use crate::collector;
 use crate::root_common::{
-    atomic_bytes, atomic_json, boolish, chown_root_group, hostname, nonempty, now, number,
-    read_json, run, run_env, string, user_ids, Lock, Output, Paths, BACKEND_REVISION,
+    atomic_bytes, atomic_json, boolish, boot_id, chown_root_group, hostname, monotonic_usec,
+    nonempty, now, number, read_json, run, run_env, string, user_ids, Lock, Output, Paths,
+    BACKEND_REVISION, RESTIC_JOB_STATE,
 };
 use chrono::DateTime;
 use regex::Regex;
@@ -9,6 +10,8 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -25,6 +28,9 @@ const LABELS: &[(&str, &str)] = &[
     ("eject", "Backup HDD safe eject"),
     ("refresh-manifests", "Recovery manifest refresh"),
 ];
+
+const EXTERNAL_UNITS: &[&str] = &["restic-system-backup.service", "restic-maintenance.service"];
+const STORAGE_LOCK: &str = "/run/backup-recovery/storage.lock";
 
 fn label(name: &str) -> String {
     LABELS
@@ -145,6 +151,8 @@ struct Context<'a> {
     config: Value,
     name: &'a str,
     started: i64,
+    started_usec: Option<u64>,
+    boot_id: String,
     success_message: Option<String>,
 }
 
@@ -159,16 +167,13 @@ impl Context<'_> {
     ) -> Result<(), String> {
         let payload = json!({
             "schema_version": 1, "action": self.name, "state": state, "phase": phase,
-            "started_at": self.started, "updated_at": now(), "finished_at": finished,
+            "started_at": self.started, "started_usec": self.started_usec, "boot_id": self.boot_id,
+            "updated_at": now(), "finished_at": finished,
             "message": message, "progress": progress,
         });
-        let path = self.paths.state("action-state.json");
-        atomic_json(&path, &payload, 0o640)?;
-        if self.paths.real_system() {
-            let user = string(&self.config["user"]);
-            if let Ok((_, gid, _)) = user_ids(user.trim()) {
-                chown_root_group(&path, gid, 0o640)?;
-            }
+        self.marker("action-state.json", &payload)?;
+        if finished.is_some() {
+            self.marker(&format!("action-{}.json", self.name), &payload)?;
         }
         Ok(())
     }
@@ -181,9 +186,9 @@ impl Context<'_> {
         self.publish("running", label, progress, "", None)
     }
 
-    fn marker(&self, name: &str, payload: Value) -> Result<(), String> {
+    fn marker(&self, name: &str, payload: impl std::borrow::Borrow<Value>) -> Result<(), String> {
         let path = self.paths.state(name);
-        atomic_json(&path, &payload, 0o640)?;
+        atomic_json(&path, payload.borrow(), 0o640)?;
         if self.paths.real_system() {
             let user = string(&self.config["user"]);
             if let Ok((_, gid, _)) = user_ids(user.trim()) {
@@ -292,6 +297,20 @@ fn strings(value: &Value) -> Vec<String> {
     })
 }
 
+fn is_mounted(mountpoint: &str) -> Result<bool, String> {
+    if mountpoint.is_empty() || !Path::new(mountpoint).is_absolute() {
+        return Err("Backup mountpoint must be an absolute path.".into());
+    }
+    let output = run("mountpoint", &["-q", "--", mountpoint], 5);
+    match output.code {
+        0 => Ok(true),
+        32 => Ok(false),
+        code => Err(format!(
+            "Could not verify the mount at {mountpoint} (mountpoint exit {code})."
+        )),
+    }
+}
+
 fn verify_mount(config: &Value) -> Result<String, String> {
     let mountpoint = string(&config["mountpoint"]).trim().to_owned();
     let expected = string(&config["backup_uuid"]).trim().to_owned();
@@ -301,10 +320,12 @@ fn verify_mount(config: &Value) -> Result<String, String> {
     if expected.is_empty() {
         return Err("Backup filesystem UUID is not configured.".into());
     }
-    if run("mountpoint", &["-q", &mountpoint], 5).code != 0 {
+    if !is_mounted(&mountpoint)? {
         return Err(format!("Backup disk is not mounted at {mountpoint}."));
     }
-    let output = run("findmnt", &["-rn", "-o", "UUID", &mountpoint], 5);
+    let output = run(
+        "findmnt", &["-rn", "-o", "UUID", "--mountpoint", &mountpoint], 5,
+    );
     let actual = if output.code == 0 {
         output.out().trim().to_owned()
     } else {
@@ -575,6 +596,7 @@ fn backup(ctx: &mut Context<'_>) -> Result<(), String> {
         .as_ref()
         .map_or_else(String::new, |row| string(&row["id"]));
     ctx.phase("Starting Restic backup")?;
+    let submitted_usec = monotonic_usec().ok_or("Could not track the Restic backup invocation.")?;
     systemd_job(ctx, "restic-system-backup.service", 7200)?;
     ctx.phase("Verifying resulting snapshot")?;
     let after_repo = ctx.repository_id()?;
@@ -595,17 +617,20 @@ fn backup(ctx: &mut Context<'_>) -> Result<(), String> {
     let timestamp = string(&after["time"]);
     let mut result = "new-snapshot";
     if !before_id.is_empty() && before_id == after_id {
-        if !backup_allows_unchanged(&ctx.config) {
+        let job = read_json(&ctx.paths.state(RESTIC_JOB_STATE), json!({}));
+        let verified_run = job["boot_id"] == ctx.boot_id && !ctx.boot_id.is_empty()
+            && job["finished_usec"].as_u64().is_some_and(|finished| finished >= submitted_usec)
+            && job["status"] == "completed";
+        if !verified_run || !backup_allows_unchanged(&ctx.config) {
             ctx.marker("backup-proof.json", json!({
                 "ok": false, "time": now(),
-                "detail": "Backup service exited successfully but no new matching snapshot was created.",
+                "detail": "No new matching snapshot or confirmed unchanged backup was recorded.",
                 "backup_uuid": string(&ctx.config["backup_uuid"]), "repository_id": after_repo,
                 "snapshot_id": after_id, "snapshot_time": timestamp,
                 "hostname": string(&after["hostname"]), "backend_revision": BACKEND_REVISION,
             }))?;
             return Err(
-                "Backup service succeeded, but no new expected Restic snapshot was verified."
-                    .into(),
+                "No new matching snapshot or confirmed unchanged backup was recorded.".into(),
             );
         }
         result = "unchanged-skip";
@@ -963,12 +988,12 @@ fn smart(ctx: &Context<'_>, kind: &str) -> Result<(), String> {
 
 fn mount(ctx: &Context<'_>) -> Result<(), String> {
     ctx.phase("Mounting verified backup filesystem")?;
-    let mountpoint = string(&ctx.config["mountpoint"]);
+    let mountpoint = string(&ctx.config["mountpoint"]).trim().to_owned();
     let uuid = string(&ctx.config["backup_uuid"]);
     if !ctx.paths.at("/dev/disk/by-uuid").join(&uuid).exists() {
         return Err("Backup HDD is not connected.".into());
     }
-    if run("mountpoint", &["-q", &mountpoint], 5).code == 0 {
+    if is_mounted(&mountpoint)? {
         verify_mount(&ctx.config)?;
         return ctx.record("disk", "Backup disk already mounted", &mountpoint, "info");
     }
@@ -992,66 +1017,52 @@ fn mount(ctx: &Context<'_>) -> Result<(), String> {
     )
 }
 
-fn busy_backup_units() -> Vec<String> {
-    const UNITS: &[&str] = &[
-        "restic-system-backup.service",
-        "restic-maintenance.service",
-        "backup-recovery-backup.service",
-        "backup-recovery-timeshift.service",
-        "backup-recovery-restic-check.service",
-        "backup-recovery-restore-test.service",
-        "backup-recovery-refresh-manifests.service",
-        "backup-recovery-smart-short.service",
-        "backup-recovery-smart-long.service",
-    ];
-    UNITS
-        .iter()
-        .filter(|unit| {
-            matches!(
-                run("systemctl", &["is-active", unit], 5).out().trim(),
-                "active" | "activating"
-            )
-        })
-        .map(|unit| (*unit).into())
-        .collect()
-}
-
-fn smart_running(ctx: &Context<'_>) -> bool {
-    let Ok(disk) = resolve_disk(&string(&ctx.config["backup_uuid"]), ctx.paths) else {
-        return false;
-    };
-    let output = run("smartctl", &["-a", &disk], 20);
-    let low = format!("{}\n{}", output.out(), output.err()).to_lowercase();
-    low.contains("self-test routine in progress")
-        || (low.contains("self-test execution status:") && low.contains("in progress"))
-}
-
-fn eject(ctx: &Context<'_>) -> Result<(), String> {
-    ctx.phase("Checking active backup work")?;
-    let busy = busy_backup_units();
-    if !busy.is_empty() {
-        return Err(format!(
-            "Cannot unmount while backup work is active: {}",
-            busy.join(", ")
-        ));
-    }
-    if smart_running(ctx) {
-        return Err("Cannot safely eject while the backup drive is running a SMART self-test. Wait for the drive test to finish or explicitly abort it first.".into());
-    }
-    let mountpoint = string(&ctx.config["mountpoint"]);
-    if run("mountpoint", &["-q", &mountpoint], 5).code != 0 {
-        return ctx.record(
-            "disk",
-            "Backup disk already unmounted",
-            "It is safe to disconnect the HDD.",
-            "info",
+fn ensure_external_jobs_idle() -> Result<(), String> {
+    for unit in EXTERNAL_UNITS {
+        let output = run(
+            "systemctl", &["show", unit, "--property=LoadState,ActiveState,Job"], 5,
         );
+        let stdout = output.out();
+        let field = |key| {
+            stdout.lines().filter_map(|line| line.split_once('='))
+                .find_map(|(name, value)| (name == key).then_some(value))
+        };
+        match (output.code, field("LoadState"), field("ActiveState"), field("Job")) {
+            (0, Some("loaded" | "masked" | "not-found"), Some("inactive" | "failed"), Some("")) => (),
+            (0, Some("loaded"), Some(_), Some(_)) => return Err(format!("Busy: {unit} has active or queued work.")),
+            _ => return Err(format!("Could not verify the state of {unit}.")),
+        }
+    }
+    Ok(())
+}
+
+fn check_smart_idle(ctx: &Context<'_>) -> Result<bool, String> {
+    let Ok(disk) = resolve_disk(&string(&ctx.config["backup_uuid"]), ctx.paths) else {
+        return Ok(false);
+    };
+    let output = run("smartctl", &["-c", "-l", "selftest", &disk], 20);
+    let low = format!("{}\n{}", output.out(), output.err()).to_lowercase();
+    if low.contains("in progress") {
+        return Err("A drive self-test is running. Wait for it to finish before unmounting.".into());
+    }
+    Ok(output.code != 124 && output.code & 7 == 0 && low.contains("self-test"))
+}
+
+fn eject(ctx: &mut Context<'_>) -> Result<(), String> {
+    ctx.phase("Checking active backup work")?;
+    let mountpoint = string(&ctx.config["mountpoint"]).trim().to_owned();
+    if !is_mounted(&mountpoint)? {
+        let message = "The backup filesystem was already unmounted.";
+        ctx.success_message = Some(message.into());
+        return ctx.record("disk", "Backup filesystem unmounted", message, "info");
     }
     verify_mount(&ctx.config)?;
+    let smart_checked = check_smart_idle(ctx)?;
     ctx.phase("Syncing filesystem buffers")?;
     if run("sync", &[], 60).code != 0 {
         return Err("Filesystem sync failed; the backup disk was not unmounted.".into());
     }
+    ensure_external_jobs_idle()?;
     ctx.phase("Unmounting backup filesystem")?;
     let output = run("umount", &[&mountpoint], 60);
     if output.code != 0 {
@@ -1061,17 +1072,54 @@ fn eject(ctx: &Context<'_>) -> Result<(), String> {
             output.detail()
         });
     }
-    if run("mountpoint", &["-q", &mountpoint], 5).code == 0 {
+    if is_mounted(&mountpoint)? {
         return Err(
             "Unmount command returned success but the backup filesystem is still mounted.".into(),
         );
     }
-    ctx.record(
-        "disk",
-        "Backup disk safely unmounted",
-        "Filesystem synced and unmounted. It is safe to disconnect the HDD.",
-        "success",
-    )
+    let message = if smart_checked {
+        "The backup filesystem was synced and verified unmounted."
+    } else {
+        "The backup filesystem is unmounted. Drive self-test status could not be verified."
+    };
+    ctx.success_message = Some(message.into());
+    ctx.record("disk", "Backup filesystem unmounted", message, "success")
+}
+
+pub fn hold_scheduled_storage(paths: &Paths) -> Result<(), String> {
+    let config = read_json(&paths.config(), json!({}));
+    let _storage = Lock::acquire(&paths.at(STORAGE_LOCK), true)
+        .map_err(|error| format!("Cannot lock backup storage for scheduled work: {error}"))?;
+    verify_mount(&config)?;
+    let notify = std::env::var("NOTIFY_SOCKET").map_err(|_| "systemd notification socket is missing.")?;
+    let address = if let Some(name) = notify.strip_prefix('@') {
+        SocketAddr::from_abstract_name(name)
+    } else {
+        SocketAddr::from_pathname(&notify)
+    }.map_err(|error| error.to_string())?;
+    let socket = UnixDatagram::unbound().map_err(|error| error.to_string())?;
+    socket.send_to_addr(b"READY=1\nSTATUS=Holding the backup storage lock", &address)
+        .map_err(|error| error.to_string())?;
+    // systemd stops this service when the backup or maintenance unit releases it.
+    loop {
+        thread::park();
+    }
+}
+
+pub fn record_restic_job(paths: &Paths) -> Result<(), String> {
+    let result = std::env::var("SERVICE_RESULT").map_err(|_| "systemd service result is missing.")?;
+    let exit_code = std::env::var("EXIT_CODE").unwrap_or_default();
+    let exit_status = std::env::var("EXIT_STATUS").unwrap_or_default();
+    let status = match (result.as_str(), exit_code.as_str(), exit_status.as_str()) {
+        ("success", "exited", "0") => "completed",
+        ("exec-condition", _, _) => "skipped",
+        ("success", _, _) => "unconfirmed",
+        _ => "failed",
+    };
+    atomic_json(&paths.state(RESTIC_JOB_STATE), &json!({
+        "status": status, "result": result, "time": now(), "boot_id": boot_id(),
+        "finished_usec": monotonic_usec(),
+    }), 0o600)
 }
 
 fn secure_dir(path: &Path, cfg: &Value, real_system: bool) -> Result<(), String> {
@@ -1249,12 +1297,15 @@ fn dispatch(ctx: &mut Context<'_>) -> Result<(), String> {
 }
 
 pub fn run_action(paths: &Paths, name: &str) -> Result<(), String> {
+    if !LABELS.iter().any(|(action, _)| *action == name) {
+        return Err(format!("Unsupported action: {name}"));
+    }
     let cfg = read_json(&paths.config(), json!({}));
     if !boolish(&cfg) {
         return Err("Backup Recovery configuration is missing.".into());
     }
     let started = now();
-    let lock_path = paths.at("/run/backup-recovery/storage.lock");
+    let lock_path = paths.at("/run/backup-recovery/panel.lock");
     let lock = Lock::acquire(&lock_path, true);
     let result = match lock {
         Err(_) => {
@@ -1265,62 +1316,44 @@ pub fn run_action(paths: &Paths, name: &str) -> Result<(), String> {
             ))
         }
         Ok(_guard) => {
-            let busy: Vec<&str> = ["restic-system-backup.service", "restic-maintenance.service"]
-                .iter()
-                .copied()
-                .filter(|unit| {
-                    matches!(
-                        run("systemctl", &["is-active", unit], 5).out().trim(),
-                        "active" | "activating"
-                    )
-                })
-                .collect();
-            if !busy.is_empty() {
-                Err(format!(
-                    "Busy: external backup work is active: {}",
-                    busy.join(", ")
-                ))
-            } else {
-                let mut ctx = Context {
-                    paths,
-                    config: cfg.clone(),
-                    name,
-                    started,
-                    success_message: None,
+            let mut ctx = Context {
+                paths,
+                config: cfg.clone(),
+                name,
+                started,
+                started_usec: monotonic_usec(),
+                boot_id: boot_id(),
+                success_message: None,
+            };
+            let result = (|| -> Result<(), String> {
+                ctx.publish("running", "Preparing action", json!({}), "", None)?;
+                ensure_external_jobs_idle()?;
+                // Manual backup delegates to Restic, whose service takes this lock.
+                let _storage = if name == "backup" {
+                    None
+                } else {
+                    Some(Lock::acquire(&paths.at(STORAGE_LOCK), true)
+                        .map_err(|error| format!("Busy: cannot lock backup storage: {error}"))?)
                 };
-                let result = (|| -> Result<(), String> {
-                    ctx.publish("running", "Preparing action", json!({}), "", None)?;
-                    let title = format!("{} started", label(name));
-                    notify(
-                        &cfg,
-                        "start",
-                        name,
-                        &title,
-                        "Backup & Recovery is running this operation in the background.",
-                        "low",
-                    );
-                    dispatch(&mut ctx)?;
-                    let message = ctx
-                        .success_message
-                        .clone()
-                        .unwrap_or_else(|| format!("{name} completed successfully."));
-                    ctx.publish("success", "Completed", json!({}), &message, Some(now()))?;
-                    let title = format!("{} completed", label(name));
-                    notify(
-                        &cfg,
-                        "success",
-                        name,
-                        &title,
-                        &format!("{message} · {}", duration(now() - started)),
-                        "normal",
-                    );
-                    Ok(())
-                })();
-                if let Err(ref error) = result {
-                    let _ = ctx.publish("failed", "Failed", json!({}), error, Some(now()));
-                }
-                result
+                let title = format!("{} started", label(name));
+                notify(
+                    &cfg, "start", name, &title,
+                    "Backup & Recovery is running this operation in the background.", "low",
+                );
+                dispatch(&mut ctx)?;
+                let message = ctx.success_message.as_deref().unwrap_or("Operation completed.");
+                ctx.publish("success", "Completed", json!({}), message, Some(now()))?;
+                let title = format!("{} completed", label(name));
+                notify(
+                    &cfg, "success", name, &title,
+                    &format!("{message} · {}", duration(now() - started)), "normal",
+                );
+                Ok(())
+            })();
+            if let Err(ref error) = result {
+                let _ = ctx.publish("failed", "Failed", json!({}), error, Some(now()));
             }
+            result
         }
     };
     if let Err(ref error) = result {

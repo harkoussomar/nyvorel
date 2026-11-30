@@ -35,11 +35,14 @@ mod pairing_cancel;
 mod pairing_create;
 mod pairing_readiness;
 mod phone_guide;
+mod phone_selection;
 mod power;
 mod process;
 mod reference;
 mod serve_funnel;
 mod services;
+mod setup;
+mod ssh_config_tree;
 mod ssh_evidence;
 mod ssh_policy;
 mod sshd_effective;
@@ -48,7 +51,8 @@ mod tailscale;
 mod user_service_action;
 mod wayvnc_security;
 
-const REVISION: &str = "2.4.1-rust-native";
+const REVISION: &str = "2.4.1-rust-native-r2";
+const MAX_SNAPSHOT_CACHE_AGE: f64 = 300.0;
 const UI_CONTRACT: &str = "2.4.1";
 
 fn now() -> f64 {
@@ -187,10 +191,20 @@ fn snapshot_cache() -> Value {
         Err(message) => return python_error(message),
     };
     let cached_revision = py_string(state.get("backend_revision"));
+    if cached_revision != REVISION {
+        return error(
+            "cache-revision-mismatch",
+            "The cached snapshot came from a different Arch Remote version.",
+        );
+    }
+    let age = now() - generated;
+    if generated <= 0.0 || !(0.0..=MAX_SNAPSHOT_CACHE_AGE).contains(&age) {
+        return error("cache-expired", "The cached snapshot has expired.");
+    }
     state.insert(
         "cache".into(),
         json!({"source": "persisted",
-        "age_seconds": if generated != 0.0 { Some((now() - generated).max(0.0)) } else { None },
+        "age_seconds": age,
         "current_backend_revision": REVISION, "cached_backend_revision": cached_revision}),
     );
     Value::Object(state)
@@ -391,6 +405,8 @@ fn main() {
             args.get(2).map(String::as_str).unwrap_or(""),
         ),
         Some("tailscale-status") => tailscale::run(),
+        Some("select-phone") if args.len() == 2 => phone_selection::select(&args[1]),
+        Some("confirm-phone-login") if args.len() == 2 => phone_selection::confirm_login(&args[1]),
         Some("interfaces") => interfaces::run(),
         Some("exposure") => exposure::run(),
         Some("serve-funnel") => serve_funnel::run(args.get(1).map(String::as_str).unwrap_or("")),

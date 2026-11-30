@@ -25,8 +25,44 @@ python3 rust/arch-remote/deploy_full_native.py verify
 python3 rust/arch-remote/deploy_full_native.py rollback
 ```
 
-The Python commands above are deployment tooling only. Runtime entry points
-are `scripts/arch-remote/nyvorel-arch-remote` and `~/.local/bin/arch-remote`.
+The Python commands above are historical deployment tooling. The Nyvorel panel
+uses `scripts/system/nyvorel-arch-remote`. Source and package installations
+provide `nyvorel remote status` and the on-demand service commands.
+
+## First-time setup
+
+1. Enable Arch Remote in Nyvorel Settings under **Services → Optional tools**.
+   Open it with **Super+Y**. The Overview shows the next action as local
+   prerequisites become available.
+2. Install and connect Tailscale on the Arch computer and sign in on the phone
+   to the same tailnet. Install OpenSSH on Arch for terminal or SFTP access.
+   Add the phone application's public key to the desktop account, review the
+   OpenSSH server settings locally, and start SSH when ready.
+3. Choose the phone in Arch Remote and run its SSH command on that device.
+   Compare the host fingerprint at first connection. Arch Remote looks for a
+   recent public-key sign-in by this account from the selected device's address.
+   The Phone page also accepts an explicit confirmation labeled **I signed in**.
+4. Private Share and WayVNC need their own user service and security
+   configuration. They stay on demand. To use Private Share from another
+   device, the supported Serve route is HTTPS on port 443 at the tailnet node
+   name, rooted at `/`, proxying to the local LAN Share service on port 8000.
+   Arch Remote blocks starting or restarting LAN Share while Funnel is public
+   or its status is unavailable. If a newly started sharing service binds
+   outside its expected network scope, Arch Remote attempts to stop it and
+   reports whether the port cleared. Use the Phone page to check the
+   optional service prerequisites and start or stop them.
+
+**Verify SSH configuration** evaluates the current OpenSSH files with
+`sshd -T -C`. The Security page identifies the modeled phone or local
+connection. Policy verification covers the evaluated connection and local
+configuration. SSH sign-in evidence and the user's confirmation are shown
+separately on the Phone page.
+
+Setup references: [Tailscale on Linux](https://tailscale.com/docs/install/linux),
+[Arch Linux OpenSSH](https://wiki.archlinux.org/title/OpenSSH),
+[Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve),
+[OpenSSH test mode](https://man.openbsd.org/sshd.8), and
+[WayVNC authentication](https://github.com/any1/wayvnc#encryption--authentication).
 
 ## Historical migration stages
 
@@ -46,10 +82,11 @@ cargo build --release --offline
 python3 tests/full_native_runtime.py target/release/nyvorel-arch-remote
 ```
 
-The isolated runtime test stubs `systemctl`, asserts that the Python controller
-was never executed, and exercises the native worker without changing host
-services or displays. Earlier `*_parity.py` scripts document and compare the
-incremental stage contracts against the former Python implementation.
+Run `bash scripts/ci/test-arch-remote.sh` from the repository root for the same
+checks used by CI. The isolated runtime test supplies local fixtures for
+systemd, listeners, and Tailscale. It tests snapshot freshness, device
+selection, service operations, pairing gates, and CLI routes. The parity
+fixtures cover retained behavior from the former Python implementation.
 
 The active installation was backed up to
 `.migration-backups/arch-remote-20261104-013347/` with mode `0700`. It contains

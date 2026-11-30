@@ -37,7 +37,7 @@ fn first<'a>(values: impl IntoIterator<Item = Option<&'a Value>>) -> Option<&'a 
     values.into_iter().flatten().find(|item| truthy(Some(item)))
 }
 
-fn peer(peer: &Value, self_peer: bool) -> Value {
+fn peer(peer: &Value, self_peer: bool, native: bool) -> Value {
     let addresses = first([peer.get("TailscaleIPs"), peer.get("Addresses")])
         .and_then(Value::as_array)
         .cloned()
@@ -70,9 +70,19 @@ fn peer(peer: &Value, self_peer: bool) -> Value {
         .get("Active")
         .map(|value| truthy(Some(value)))
         .unwrap_or(online);
-    json!({"hostname": hostname, "dns_name": dns_name, "os": os, "addresses": addresses,
+    let mut device = json!({"hostname": hostname, "dns_name": dns_name, "os": os, "addresses": addresses,
         "online": online, "active": active, "last_seen": text(peer.get("LastSeen")),
-        "last_handshake": text(peer.get("LastHandshake")), "is_self": self_peer})
+        "last_handshake": text(peer.get("LastHandshake")), "is_self": self_peer});
+    if native {
+        let id = peer["ID"].as_str().filter(|id| !id.is_empty()).or_else(|| {
+            addresses
+                .iter()
+                .find(|ip| ip.parse::<std::net::IpAddr>().is_ok())
+                .map(String::as_str)
+        });
+        device["id"] = json!(id);
+    }
+    device
 }
 
 fn hostname() -> String {
@@ -88,6 +98,10 @@ fn hostname() -> String {
 }
 
 pub fn run() -> Value {
+    collect(false)
+}
+
+pub fn collect(native: bool) -> Value {
     let mut command = Command::new("tailscale");
     command.args(["status", "--json"]);
     let result = process::run(&mut command, Duration::from_secs(6));
@@ -124,38 +138,42 @@ pub fn run() -> Value {
         .to_string();
     let mut devices = Vec::new();
     if truthy(Some(self_peer)) {
-        devices.push(peer(self_peer, true));
+        devices.push(peer(self_peer, true, native));
     }
     match payload.get("Peer") {
         Some(Value::Object(peers)) => {
             for item in peers.values() {
                 if item.is_object() {
-                    devices.push(peer(item, false));
+                    devices.push(peer(item, false, native));
                 }
             }
         }
         Some(Value::Array(peers)) => {
             for item in peers {
                 if item.is_object() {
-                    devices.push(peer(item, false));
+                    devices.push(peer(item, false, native));
                 }
             }
         }
         _ => {}
     }
-    let phone = devices
-        .iter()
-        .find(|device| {
-            let searchable = format!(
-                "{} {} {}",
-                device["hostname"].as_str().unwrap_or(""),
-                device["dns_name"].as_str().unwrap_or(""),
-                device["os"].as_str().unwrap_or("")
-            )
-            .to_lowercase();
-            searchable.contains("android") || searchable.contains("s22")
+    let phone = (!native)
+        .then(|| {
+            devices
+                .iter()
+                .find(|device| {
+                    let searchable = format!(
+                        "{} {} {}",
+                        device["hostname"].as_str().unwrap_or(""),
+                        device["dns_name"].as_str().unwrap_or(""),
+                        device["os"].as_str().unwrap_or("")
+                    )
+                    .to_lowercase();
+                    searchable.contains("android") || searchable.contains("s22")
+                })
+                .cloned()
         })
-        .cloned();
+        .flatten();
     let health_messages = match payload.get("Health").filter(|value| truthy(Some(value))) {
         Some(Value::Array(items)) => items
             .iter()

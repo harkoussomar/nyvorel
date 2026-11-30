@@ -1,3 +1,4 @@
+use nyvorel_backup_recovery::root_common::{boot_id, monotonic_usec};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -126,11 +127,15 @@ fn parse_unit_states(text: &str, units: &[&str]) -> Map<String, Value> {
                         data.insert(field.into(), json!(value));
                     }
                 }
-                if let Some(value) = block.get("ExecMainStatus") {
-                    data.insert(
-                        "exec_main_status".into(),
-                        value.parse::<i64>().map_or(Value::Null, |n| json!(n)),
-                    );
+                for (key, field) in [
+                    ("ExecMainStatus", "exec_main_status"),
+                    ("ExecMainCode", "exec_main_code"),
+                    ("ExecMainStartTimestampMonotonic", "exec_started_usec"),
+                    ("ExecMainExitTimestampMonotonic", "exec_finished_usec"),
+                ] {
+                    if let Some(value) = block.get(key).and_then(|value| value.parse::<u64>().ok()) {
+                        data.insert(field.into(), json!(value));
+                    }
                 }
             }
         }
@@ -163,11 +168,11 @@ fn unit_states(units: &[&str]) -> Map<String, Value> {
         .chain([UNIT_PROPERTIES_ARG, "--no-pager"])
         .collect();
     let output = run("systemctl", &args, Duration::from_secs(6));
-    parse_unit_states(if output.code == 0 { &output.stdout } else { "" }, &unique)
+    parse_unit_states(&output.stdout, &unique)
 }
 
 const UNIT_PROPERTIES_ARG: &str =
-    "--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,ActiveEnterTimestamp,InactiveEnterTimestamp";
+    "--property=Id,LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,ExecMainStartTimestampMonotonic,ExecMainExitTimestampMonotonic,ActiveEnterTimestamp,InactiveEnterTimestamp";
 
 fn dotfiles_empty() -> Value {
     json!({"available": false, "clean": false, "changed_count": null, "latest": null})
@@ -363,7 +368,7 @@ fn running(name: &str, states: &Map<String, Value>, unit: &str) -> bool {
     let _ = name;
     matches!(
         states[unit]["active_state"].as_str(),
-        Some("active" | "activating")
+        Some("active" | "activating" | "deactivating" | "reloading")
     )
 }
 
@@ -457,19 +462,26 @@ fn load_state(instant: bool, refresh_dotfiles: bool) -> Value {
         data["snapshot_mode"] = json!("instant-cache");
     } else {
         let all = all_units();
-        let units: Vec<&str> = all.iter().map(|(_, unit)| *unit).collect();
+        let units: Vec<&str> = all.iter().map(|(_, unit)| *unit)
+            .chain(["backup-recovery-state.service"]).collect();
         let states = unit_states(&units);
+        let collector = &states["backup-recovery-state.service"];
+        data["setup_status"] = json!(match collector["load_state"].as_str() {
+            Some("not-found" | "masked") => "service-unavailable",
+            Some("loaded") if integer(&data["generated_at"]) > 0 => "ready",
+            Some("loaded") => "state-missing",
+            _ => "unknown",
+        });
         let mut actions = Map::new();
         let mut external = Map::new();
         let mut running_names = Vec::new();
+        let state_dir = Path::new(ACTION_STATE_FILE).parent().expect("action state directory");
         for (name, unit) in ACTION_UNITS {
-            actions.insert(
-                (*name).into(),
-                states
-                    .get(*unit)
-                    .cloned()
-                    .unwrap_or_else(|| empty_unit_state(unit)),
-            );
+            let mut state = states.get(*unit).cloned().unwrap_or_else(|| empty_unit_state(unit));
+            if let Some(outcome) = read_object(&state_dir.join(format!("action-{name}.json"))) {
+                state["outcome"] = outcome;
+            }
+            actions.insert((*name).into(), state);
             if running(name, &states, unit) {
                 running_names.push(*name);
             }
@@ -559,6 +571,9 @@ fn action(name: &str) -> Value {
             "action": name, "current_action": current, "unit": current_unit,
         });
     }
+    let Some(submitted_usec) = monotonic_usec() else {
+        return json!({"ok": false, "error": "clock-unavailable", "message": "Unable to track a new backup operation."});
+    };
     let output = run(
         "systemctl",
         &["start", "--no-block", unit],
@@ -575,7 +590,8 @@ fn action(name: &str) -> Value {
             "action": name, "unit": unit,
         });
     }
-    json!({"ok": true, "accepted": true, "action": name, "unit": unit})
+    json!({"ok": true, "accepted": true, "action": name, "unit": unit,
+        "submitted_usec": submitted_usec, "boot_id": boot_id()})
 }
 
 fn main() {

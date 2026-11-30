@@ -46,18 +46,95 @@ fn state_label(running: bool, ready: bool) -> &'static str {
     }
 }
 
+fn native_commands(
+    sections: &mut Value,
+    phone: &Value,
+    share_url: &str,
+    allow_share: bool,
+    allow_desktop: bool,
+) -> Option<()> {
+    let ssh = text(&phone["ssh_command"]);
+    let run_remote = |command: &str| {
+        if ssh.is_empty() {
+            String::new()
+        } else {
+            format!("{ssh} '{command}'")
+        }
+    };
+    let entries = sections
+        .as_array_mut()?
+        .iter_mut()
+        .flat_map(|section| section["entries"].as_array_mut().into_iter().flatten());
+    for item in entries {
+        let command = text(&item["command"]).to_owned();
+        let alias = command.strip_prefix("archctl ");
+        let replacement = match alias {
+            Some("shell") => ssh.into(),
+            Some("files") if !ssh.is_empty() => {
+                let host = text(&phone["sftp"]["host"]);
+                let user = text(&phone["sftp"]["user"]);
+                let host = if host.contains(':') {
+                    format!("[{host}]")
+                } else {
+                    host.into()
+                };
+                format!("sftp {user}@{host}")
+            }
+            Some("files") => String::new(),
+            Some("vnc-logs") => run_remote("journalctl --user -u wayvnc-remote -n 60 --no-pager"),
+            Some("share-logs") => run_remote("journalctl --user -u lan-share -n 60 --no-pager"),
+            Some("url") => share_url.into(),
+            Some(action) => run_remote(&format!("nyvorel remote {action}")),
+            None if command == "ssh arch-pc 'arch-remote status'" => {
+                run_remote("nyvorel remote status")
+            }
+            None if command.starts_with("systemctl --user start lan-share") => {
+                "nyvorel remote share-on".into()
+            }
+            None if command.starts_with("systemctl --user restart lan-share") => {
+                "nyvorel remote share-restart".into()
+            }
+            None => continue,
+        };
+        let can_run = match alias {
+            Some("share-on" | "share-restart") => allow_share,
+            Some("desktop-on" | "desktop-restart") => allow_desktop,
+            _ => true,
+        };
+        if !can_run {
+            item["action_args"] = json!([]);
+            item["action_label"] = json!("");
+        }
+        if alias == Some("shell") {
+            item["title"] = json!("Connect over SSH");
+            item["description"] = json!("Open a terminal on this computer from your phone.");
+        } else if alias.is_some() && replacement.is_empty() {
+            item["description"] =
+                json!("Complete the connection setup on the Phone page to get this command.");
+        }
+        item["copyable"] = json!(can_run && !replacement.is_empty());
+        item["command"] = json!(replacement);
+    }
+    Some(())
+}
+
 pub fn derive(input: &Value) -> Option<Value> {
     let state = &input["state"];
     let phone = &state["phone_guide"];
     let tailscale = &state["tailscale"];
     let services = &state["services"];
     let wake = &state["wake"];
-    let host = chosen([
-        &phone["host"],
-        &tailscale["dns_name"],
-        &tailscale["hostname"],
-        &state["host"]["hostname"],
-    ]);
+    let native = tailscale["phone_selection"].is_object();
+    let host = if native {
+        text(&phone["host"])
+    } else {
+        chosen([
+            &phone["host"],
+            &tailscale["dns_name"],
+            &tailscale["hostname"],
+            &state["host"]["hostname"],
+        ])
+    };
     let share_url = text(&phone["share"]["url"]);
     let vnc_fallback = if host.is_empty() {
         String::new()
@@ -293,6 +370,35 @@ pub fn derive(input: &Value) -> Option<Value> {
         "current_state",
         json!(lid_status),
     )?;
+
+    if native {
+        let allow_share = services["lan_share"]["loaded"] == true
+            && crate::serve_funnel::share_start_blocker(tailscale).is_none();
+        let allow_desktop = phone["vnc"]["start_available"] == true;
+        native_commands(&mut sections, phone, share_url, allow_share, allow_desktop)?;
+        set(
+            &mut sections,
+            "cfg-controller",
+            "value",
+            json!("nyvorel remote status"),
+        )?;
+        let sections = sections.as_array_mut()?;
+        for (section_id, title, description) in [
+            ("private-share", "Set up Private Share",
+                "Install the LAN Share companion and its user service. Bind it to loopback port 8000. To reach it from your phone, configure a private HTTPS Tailscale Serve route for that port. Refresh Arch Remote, then start the service or generate a pairing QR."),
+            ("remote-desktop", "Set up Remote Desktop",
+                "Install WayVNC and configure the wayvnc-remote user service with the Arch Remote launcher. Use TLS, a dedicated password, and the current Tailscale address for the port 5900 listener. Start from an active Hyprland session, then connect with a VeNCrypt-capable VNC client."),
+            ("power", "Verify the wake path",
+                "Use an always-awake sender on the same local network to test your intended sleep state. After wake, reconnect over Tailscale from your phone. The capability and configuration checks here show what this computer reports."),
+        ] {
+            let section = sections.iter_mut().find(|item| item["id"] == section_id)?;
+            section["entries"].as_array_mut()?.insert(0, json!({
+                "id": format!("setup-{section_id}"), "title": title, "description": description,
+                "kind":"guide", "category":section_id, "platform":"arch",
+                "copyable":false, "importance":"essential"
+            }));
+        }
+    }
 
     let serialized = serde_json::to_string(&sections).ok()?;
     if ["/pair#t=", "authkey-", "session_cookie", "pair_url"]

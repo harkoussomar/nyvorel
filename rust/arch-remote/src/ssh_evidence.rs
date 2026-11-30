@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-fn auth() -> Option<Value> {
+fn auth(user: Option<&str>) -> Option<Value> {
     let mut base = json!({
         "checked_at": super::now(), "last_success_at": 0.0,
         "last_success_ip": "", "last_success_message": "", "failure_count": 0,
@@ -25,11 +25,26 @@ fn auth() -> Option<Value> {
         "json",
     ]);
     let output = match process::run(&mut command, Duration::from_secs(8)) {
-        Err(_) => return Some(base),
+        Err(_) => {
+            if user.is_some() {
+                base["readable"] = json!(false);
+            }
+            return Some(base);
+        }
         Ok(None) => return None,
         Ok(Some(output)) => output,
     };
     let pattern = Regex::new(r" from ([0-9a-fA-F:.]+) port ").unwrap();
+    let accepted = Regex::new(r"^Accepted publickey for (\S+) from (\S+) port ").unwrap();
+    let mut recent = std::collections::BTreeMap::new();
+    let readable =
+        output.status.success() && !output.stderr.to_ascii_lowercase().contains("permissions");
+    if let Some(user) = user {
+        base["readable"] = json!(readable);
+        if !readable || user.is_empty() {
+            return Some(base);
+        }
+    }
     let mut success: Option<(f64, String, String)> = None;
     let mut failures = 0_u64;
     for raw in output.stdout.lines() {
@@ -53,6 +68,21 @@ fn auth() -> Option<Value> {
             .map(|value| value as f64 / 1_000_000.0)
             .unwrap_or(0.0);
         if lower.contains("accepted publickey") {
+            if let Some(user) = user {
+                let Some(record) = accepted.captures(&message) else {
+                    continue;
+                };
+                if user != &record[1] || timestamp <= 0.0 {
+                    continue;
+                }
+                let Ok(ip) = record[2].parse::<std::net::IpAddr>() else {
+                    continue;
+                };
+                let newest = recent
+                    .entry(ip.to_canonical().to_string())
+                    .or_insert(0.0_f64);
+                *newest = newest.max(timestamp);
+            }
             let ip = pattern
                 .captures(&message)
                 .map(|capture| capture[1].to_string())
@@ -79,7 +109,12 @@ fn auth() -> Option<Value> {
     if let Some((timestamp, ip, message)) = success {
         base["last_success_at"] = json!(timestamp);
         base["last_success_ip"] = json!(ip);
-        base["last_success_message"] = json!(message.chars().take(500).collect::<String>());
+        if user.is_none() {
+            base["last_success_message"] = json!(message.chars().take(500).collect::<String>());
+        }
+    }
+    if user.is_some() {
+        base["recent_success_by_address"] = json!(recent);
     }
     base["failure_count"] = json!(failures);
     Some(base)
@@ -111,8 +146,12 @@ fn fingerprint(path: &str) -> Option<Value> {
 }
 
 pub fn run(path: &str) -> Value {
-    match (auth(), fingerprint(path)) {
+    match (auth(None), fingerprint(path)) {
         (Some(auth), Some(fingerprint)) => json!({"auth": auth, "fingerprint": fingerprint}),
         _ => json!({"error": true, "message": "SSH evidence command timed out"}),
     }
+}
+
+pub fn collect(path: &str, user: &str) -> Value {
+    json!({"auth": auth(Some(user)).unwrap_or(json!({"readable": false})), "fingerprint": fingerprint(path)})
 }

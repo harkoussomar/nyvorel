@@ -22,6 +22,9 @@ UNITS = ("state", "backup", "timeshift", "restic-check", "restore-test",
          "smart-short", "smart-long", "mount", "eject", "refresh-manifests")
 DROPIN_NAME = "90-nyvorel-rust.conf"
 SNAPSHOTS = ROOT / ".migration-backups"
+SYSTEM_UNITS = Path("/etc/systemd/system")
+SCHEDULED_UNITS = {"backup": "restic-system-backup.service", "maintenance": "restic-maintenance.service"}
+STORAGE_TEMPLATE = "nyvorel-backup-storage@.service"
 
 
 def systemctl(*args):
@@ -31,11 +34,10 @@ def systemctl(*args):
 
 
 def dropin(action):
-    return (Path("/etc/systemd/system") /
-            f"backup-recovery-{action}.service.d" / DROPIN_NAME)
+    return SYSTEM_UNITS / f"backup-recovery-{action}.service.d" / DROPIN_NAME
 
 
-def snapshot():
+def snapshot(storage_files):
     name = "backup-recovery-full-rust-" + datetime.now().strftime("%Y%m%d-%H%M%S")
     directory = SNAPSHOTS / name
     directory.mkdir(parents=True, mode=0o700)
@@ -45,7 +47,7 @@ def snapshot():
     units_dir = directory / "units"
     units_dir.mkdir()
     for action in UNITS:
-        unit = Path("/etc/systemd/system") / f"backup-recovery-{action}.service"
+        unit = SYSTEM_UNITS / f"backup-recovery-{action}.service"
         if not unit.is_file():
             raise RuntimeError(f"Missing system service: {unit}")
         shutil.copy2(unit, units_dir / unit.name)
@@ -53,6 +55,11 @@ def snapshot():
         manifest["dropins"][action] = previous.exists()
         if previous.exists():
             shutil.copy2(previous, directory / f"previous-{action}.conf")
+    manifest["storage_files"] = {}
+    for name, target in storage_files.items():
+        manifest["storage_files"][name] = target.exists()
+        if target.exists():
+            shutil.copy2(target, directory / f"previous-storage-{name}.conf")
     (directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     (directory / "ROLLBACK.txt").write_text(
         f"Restore with: pkexec /usr/bin/python3 {Path(__file__).resolve()} rollback {directory}\n")
@@ -78,6 +85,13 @@ def restore(directory):
             shutil.copy2(directory / f"previous-{action}.conf", target)
         else:
             target.unlink(missing_ok=True)
+    for name, existed in manifest.get("storage_files", {}).items():
+        target = storage_paths()[name]
+        if existed:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(directory / f"previous-storage-{name}.conf", target)
+        else:
+            target.unlink(missing_ok=True)
     if manifest["old_binary"]:
         shutil.copy2(directory / "previous-root-binary", DEST)
     else:
@@ -87,16 +101,47 @@ def restore(directory):
         raise RuntimeError(f"systemd reload failed: {result.stderr.strip()}")
 
 
+def storage_paths():
+    return {"template": SYSTEM_UNITS / STORAGE_TEMPLATE, **{
+        name: SYSTEM_UNITS / f"{unit}.d" / "90-nyvorel-storage-lock.conf"
+        for name, unit in SCHEDULED_UNITS.items()
+    }}
+
+
+def install_storage_guard(files):
+    for name, target in files.items():
+        if name == "template":
+            contents = ("[Unit]\nDescription=Nyvorel backup storage lock for %i\n"
+                        "StopWhenUnneeded=yes\n\n[Service]\nType=notify\n"
+                        f"ExecStart={DEST} hold-scheduled-storage\nTimeoutStartSec=20s\n")
+        else:
+            guard = f"nyvorel-backup-storage@{name}.service"
+            contents = f"[Unit]\nBindsTo={guard}\nAfter={guard}\n"
+            if name == "backup":
+                contents += f"\n[Service]\nExecStopPost=-+{DEST} record-restic-job\n"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(contents)
+        target.chmod(0o644)
+
+
 def install():
     if not SOURCE.is_file() or not os.access(SOURCE, os.X_OK):
         raise RuntimeError(f"Build the release binary first: {SOURCE}")
-    for action in UNITS:
-        if action == "state":
-            continue
-        state = systemctl("is-active", f"backup-recovery-{action}.service")
-        if state.stdout.strip() in ("active", "activating", "reloading"):
-            raise RuntimeError(f"Action still running: backup-recovery-{action}.service")
-    directory = snapshot()
+    files = storage_paths()
+    for name, unit in SCHEDULED_UNITS.items():
+        load = systemctl("show", unit, "-p", "LoadState", "--value")
+        if load.returncode or load.stdout.strip() not in ("loaded", "not-found", "masked"):
+            raise RuntimeError(f"Could not inspect scheduled unit: {unit}")
+        if load.stdout.strip() != "loaded":
+            files.pop(name)
+    units = [f"backup-recovery-{action}.service" for action in UNITS if action != "state"]
+    units.extend(unit for name, unit in SCHEDULED_UNITS.items() if name in files)
+    for unit in units:
+        state = systemctl("show", unit, "-p", "ActiveState", "-p", "Job")
+        data = dict(line.split("=", 1) for line in state.stdout.splitlines() if "=" in line)
+        if state.returncode or data.get("ActiveState") not in ("inactive", "failed") or data.get("Job") != "":
+            raise RuntimeError(f"Could not confirm that {unit} is idle")
+    directory = snapshot(files)
     try:
         DEST.parent.mkdir(parents=True, exist_ok=True)
         staged = DEST.with_name(DEST.name + ".new")
@@ -112,6 +157,7 @@ def install():
                 f"ExecStart={DEST} {command}\n"
             )
             target.chmod(0o644)
+        install_storage_guard(files)
         result = systemctl("daemon-reload")
         if result.returncode:
             raise RuntimeError(f"systemd reload failed: {result.stderr.strip()}")
@@ -119,6 +165,12 @@ def install():
             result = systemctl("show", f"backup-recovery-{action}.service", "-p", "ExecStart")
             if result.returncode or str(DEST) not in result.stdout:
                 raise RuntimeError(f"Rust command not active for {action}: {result.stderr.strip()}")
+        for name, unit in SCHEDULED_UNITS.items():
+            if name not in files:
+                continue
+            result = systemctl("show", unit, "-p", "BindsTo", "--value")
+            if result.returncode or f"nyvorel-backup-storage@{name}.service" not in result.stdout.split():
+                raise RuntimeError(f"Backup storage guard not active for {unit}")
         result = systemctl("start", "backup-recovery-state.service")
         if result.returncode:
             raise RuntimeError(f"Rust state collector failed: {result.stderr.strip()}")

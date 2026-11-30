@@ -12,11 +12,28 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const BACKEND_REVISION: &str = "1.6.0-phase4-final";
 pub const UI_CONTRACT: &str = "1.6.0";
 pub const SCHEMA_VERSION: i64 = 2;
+pub const RESTIC_JOB_STATE: &str = "restic-system-backup-job.json";
 
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs() as i64)
+}
+
+pub fn monotonic_usec() -> Option<u64> {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // systemd's ExecMain*TimestampMonotonic use the same clock.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+        return None;
+    }
+    Some(time.tv_sec as u64 * 1_000_000 + time.tv_nsec as u64 / 1000)
+}
+
+pub fn boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
 }
 
 #[derive(Clone)]

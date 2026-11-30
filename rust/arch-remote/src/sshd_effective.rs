@@ -7,13 +7,17 @@ use std::process::Command;
 use std::time::Duration;
 
 pub fn run(binary: &str, pkexec: &str, user: &str, privileged: bool) -> Value {
+    let context = format!("user={user},host=localhost,addr=127.0.0.1");
+    evaluate(binary, pkexec, &context, privileged)
+}
+
+pub fn evaluate(binary: &str, pkexec: &str, context: &str, privileged: bool) -> Value {
     if binary.is_empty() {
         return json!({"ok": false, "values": {}, "error": "sshd executable is unavailable", "source": "none"});
     }
     if privileged && pkexec.is_empty() {
         return json!({"ok": false, "values": {}, "error": "pkexec is unavailable", "source": "/usr/bin/sshd -T"});
     }
-    let context = format!("user={user},host=localhost,addr=127.0.0.1");
     let source = format!(
         "{}{} -T -C {context}",
         if privileged { "pkexec " } else { "" },
@@ -27,7 +31,7 @@ pub fn run(binary: &str, pkexec: &str, user: &str, privileged: bool) -> Value {
     if privileged {
         command.arg(binary);
     }
-    command.args(["-T", "-C", &context]);
+    command.args(["-T", "-C", context]);
     let output = match process::run(
         &mut command,
         Duration::from_secs(if privileged { 20 } else { 7 }),
