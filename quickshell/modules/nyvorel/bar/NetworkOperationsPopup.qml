@@ -127,7 +127,7 @@ StyledPopup {
         Item { Layout.fillWidth: true }
         StyledText { text: parent.note; font.pixelSize: 10; color: root.muted }
     }
-    Item {
+    contentComponent: Item {
         id: panel
         implicitWidth: root.panelWidth
         implicitHeight: root.panelHeight

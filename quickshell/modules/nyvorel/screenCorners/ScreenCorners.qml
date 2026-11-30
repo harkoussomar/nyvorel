@@ -3,15 +3,12 @@ import qs.modules.common
 import qs.modules.common.widgets
 import qs.services
 import QtQuick
-import QtQuick.Controls
-import QtQuick.Layouts
 import Quickshell
 import Quickshell.Wayland
 import Quickshell.Hyprland
 
 Scope {
     id: screenCorners
-    readonly property Toplevel activeWindow: ToplevelManager.activeToplevel
     function isLeftCorner(corner) {
         return (
             corner === RoundCorner.CornerEnum.TopLeft
@@ -35,234 +32,290 @@ Scope {
                 !GlobalStates.sidebarRightOpen
     }
 
-    component CornerPanelWindow: PanelWindow {
-        id: cornerPanelWindow
-        property var screen: QsWindow.window?.screen
-        property var brightnessMonitor: Brightness.getMonitorForScreen(screen)
-        property bool fullscreen
-        readonly property bool drawCorner: Config.options.appearance.fakeScreenRounding === 1
-            || (Config.options.appearance.fakeScreenRounding === 2 && !fullscreen)
-        readonly property bool cornerInteraction: Config.options.sidebar.cornerOpen.enable
-            && !fullscreen && !GlobalStates.screenLocked
-            && Config.options.sidebar.cornerOpen.bottom === cornerWidget.isBottom
-        visible: drawCorner || cornerInteraction
-        property var corner
+    component CornerItem: Item {
+        id: cornerItem
 
-        exclusionMode: ExclusionMode.Ignore
-        mask: Region {
-            item: sidebarCornerOpenInteractionLoader.active ? sidebarCornerOpenInteractionLoader : null
+        required property var targetScreen
+        required property bool atBottom
+        required property bool atRight
+        required property bool drawCorner
+        required property bool interactive
+
+        readonly property int rounding: drawCorner ? Appearance.rounding.screenRounding : 0
+        readonly property int corner: atBottom
+            ? (atRight ? RoundCorner.CornerEnum.BottomRight : RoundCorner.CornerEnum.BottomLeft)
+            : (atRight ? RoundCorner.CornerEnum.TopRight : RoundCorner.CornerEnum.TopLeft)
+        readonly property bool deadPixel: Config.options.interactions.deadPixelWorkaround.enable
+        readonly property Item hitArea: interactionLoader.active ? interactionLoader : null
+
+        width: Math.max(rounding + (drawCorner && atRight && deadPixel ? 1 : 0),
+            interactive ? Config.options.sidebar.cornerOpen.cornerRegionWidth : 0)
+        height: Math.max(rounding + (drawCorner && atBottom && deadPixel ? 1 : 0),
+            interactive ? Config.options.sidebar.cornerOpen.cornerRegionHeight : 0)
+
+        Loader {
+            active: cornerItem.drawCorner
+            anchors {
+                top: cornerItem.atBottom ? undefined : parent.top
+                bottom: cornerItem.atBottom ? parent.bottom : undefined
+                left: cornerItem.atRight ? undefined : parent.left
+                right: cornerItem.atRight ? parent.right : undefined
+            }
+            width: cornerItem.rounding + (cornerItem.atRight && cornerItem.deadPixel ? 1 : 0)
+            height: cornerItem.rounding + (cornerItem.atBottom && cornerItem.deadPixel ? 1 : 0)
+
+            sourceComponent: RoundCorner {
+                corner: cornerItem.corner
+                implicitSize: cornerItem.rounding
+                rightVisualMargin: cornerItem.atRight && cornerItem.deadPixel ? 1 : 0
+                bottomVisualMargin: cornerItem.atBottom && cornerItem.deadPixel ? 1 : 0
+                renderToLayer: false
+            }
         }
+
+        Loader {
+            id: interactionLoader
+            active: cornerItem.interactive
+            anchors {
+                top: cornerItem.atBottom ? undefined : parent.top
+                bottom: cornerItem.atBottom ? parent.bottom : undefined
+                left: cornerItem.atRight ? undefined : parent.left
+                right: cornerItem.atRight ? parent.right : undefined
+            }
+            width: Config.options.sidebar.cornerOpen.cornerRegionWidth
+            height: Config.options.sidebar.cornerOpen.cornerRegionHeight
+
+            sourceComponent: FocusedScrollMouseArea {
+                id: mouseArea
+
+                property bool exactCornerTriggered: false
+
+                hoverEnabled: true
+
+                // In click-to-open mode, the absolute corner can still
+                // behave as a small hover fallback. Trigger it once per
+                // entry instead of toggling repeatedly while the pointer
+                // moves inside the 2 px edge.
+                function updateExactCorner(): void {
+                    if (
+                        Config.options.sidebar.cornerOpen.clickless
+                        || !Config.options.sidebar.cornerOpen.clicklessCornerEnd
+                    ) {
+                        mouseArea.exactCornerTriggered = false
+                        return
+                    }
+
+                    const verticalOffset =
+                        Config.options.sidebar.cornerOpen
+                            .clicklessCornerVerticalOffset
+
+                    const correctX =
+                        (
+                            cornerItem.atRight
+                            && mouseArea.mouseX >= mouseArea.width - 2
+                        )
+                        || (
+                            !cornerItem.atRight
+                            && mouseArea.mouseX <= 2
+                        )
+
+                    const edgeDistance = !cornerItem.atBottom
+                        ? mouseArea.mouseY : mouseArea.height - 1 - mouseArea.mouseY
+                    const correctY = edgeDistance <= verticalOffset
+
+                    const inExactCorner = correctX && correctY
+
+                    if (
+                        inExactCorner
+                        && !mouseArea.exactCornerTriggered
+                    ) {
+                        screenCorners.openCorner(
+                            cornerItem.corner
+                        )
+                        mouseArea.exactCornerTriggered = true
+                    } else if (!inExactCorner) {
+                        mouseArea.exactCornerTriggered = false
+                    }
+                }
+
+                onPositionChanged: updateExactCorner()
+                onExited: mouseArea.exactCornerTriggered = false
+
+                // Hover means OPEN. It must never close a sidebar simply
+                // because the pointer entered the activation region.
+                onEntered: {
+                    if (Config.options.sidebar.cornerOpen.clickless) {
+                        screenCorners.openCorner(
+                            cornerItem.corner
+                        )
+                    } else {
+                        mouseArea.updateExactCorner()
+                    }
+                }
+
+                // Click mode remains a real toggle. If the exact-corner
+                // hover fallback already opened it, the following click
+                // must not immediately close it again.
+                onPressed: {
+                    if (
+                        Config.options.sidebar.cornerOpen.clickless
+                        || mouseArea.exactCornerTriggered
+                    ) {
+                        screenCorners.openCorner(
+                            cornerItem.corner
+                        )
+                        return
+                    }
+
+                    screenCorners.toggleCorner(
+                        cornerItem.corner
+                    )
+                }
+
+                function adjustValue(direction): void {
+                    if (!Config.options.sidebar.cornerOpen.valueScroll)
+                        return
+
+                    if (!cornerItem.atRight) {
+                        const monitor = Brightness.getMonitorForScreen(cornerItem.targetScreen)
+                        if (!monitor?.ready)
+                            return
+                        monitor.setBrightness(Math.max(0, Math.min(1, (monitor.brightness ?? 0) + direction * 0.05)))
+                        GlobalStates.osdBrightnessOpen = true
+                        return
+                    }
+
+                    const audio = Audio.sink?.audio
+                    if (!audio)
+                        return
+                    const volume = audio.volume
+                    const nextVolume = volume + direction * (volume < 0.1 ? 0.01 : 0.02)
+                    audio.volume = Math.max(0, Math.min(1, nextVolume))
+                    GlobalStates.osdVolumeOpen = true
+                }
+
+                onScrollDown: adjustValue(-1)
+                onScrollUp: adjustValue(1)
+
+                onMovedAway: {
+                    mouseArea.exactCornerTriggered = false
+
+                    if (!Config.options.sidebar.cornerOpen.valueScroll)
+                        return
+
+                    if (!cornerItem.atRight)
+                        GlobalStates.osdBrightnessOpen = false
+                    else
+                        GlobalStates.osdVolumeOpen = false
+                }
+
+                Loader {
+                    active: Config.options.sidebar.cornerOpen.visualize
+                    anchors.fill: parent
+                    sourceComponent: Rectangle {
+                        color: Appearance.colors.colPrimary
+                    }
+                }
+            }
+        }
+    }
+
+    // Both corners on an edge can share a shallow surface. The mask exposes
+    // the two hotspots only, so the space between them remains click-through.
+    component CornerEdge: PanelWindow {
+        id: edge
+
+        required property bool atBottom
+        required property bool drawCorners
+        required property bool interactive
+        required property bool paired
+        property bool rightOnly: false
+
+        readonly property bool deadPixel: Config.options.interactions.deadPixelWorkaround.enable
+        implicitWidth: Math.max(leftCorner.width, rightCorner.width)
+        implicitHeight: Math.max(leftCorner.height, rightCorner.height)
+        exclusionMode: ExclusionMode.Ignore
         WlrLayershell.namespace: "quickshell:screenCorners"
         WlrLayershell.layer: WlrLayer.Overlay
         color: "transparent"
 
         anchors {
-            top: cornerWidget.isTopLeft || cornerWidget.isTopRight
-            left: cornerWidget.isBottomLeft || cornerWidget.isTopLeft
-            bottom: cornerWidget.isBottomLeft || cornerWidget.isBottomRight
-            right: cornerWidget.isTopRight || cornerWidget.isBottomRight
+            left: edge.paired || !edge.rightOnly
+            right: edge.paired || edge.rightOnly
+            top: !edge.atBottom
+            bottom: edge.atBottom
         }
         margins {
-            right: (Config.options.interactions.deadPixelWorkaround.enable && cornerPanelWindow.anchors.right) * -1
-            bottom: (Config.options.interactions.deadPixelWorkaround.enable && cornerPanelWindow.anchors.bottom) * -1
+            right: edge.deadPixel && anchors.right ? -1 : 0
+            bottom: edge.atBottom && edge.deadPixel ? -1 : 0
+        }
+        mask: Region {
+            Region { item: leftCorner.hitArea }
+            Region { item: rightCorner.hitArea }
         }
 
-        implicitWidth: cornerWidget.implicitWidth
-        implicitHeight: cornerWidget.implicitHeight
+        CornerItem {
+            id: leftCorner
+            anchors.left: parent.left
+            anchors.top: edge.atBottom ? undefined : parent.top
+            anchors.bottom: edge.atBottom ? parent.bottom : undefined
+            targetScreen: edge.screen
+            atBottom: edge.atBottom
+            atRight: false
+            drawCorner: edge.drawCorners && (edge.paired || !edge.rightOnly)
+            interactive: edge.interactive && (edge.paired || !edge.rightOnly)
+        }
 
-        RoundCorner {
-            id: cornerWidget
-            anchors.fill: parent
-            corner: cornerPanelWindow.corner
-            color: cornerPanelWindow.drawCorner ? "#000000" : "transparent"
-            rightVisualMargin: (Config.options.interactions.deadPixelWorkaround.enable && cornerPanelWindow.anchors.right) * 1
-            bottomVisualMargin: (Config.options.interactions.deadPixelWorkaround.enable && cornerPanelWindow.anchors.bottom) * 1
+        CornerItem {
+            id: rightCorner
+            anchors.right: parent.right
+            anchors.top: edge.atBottom ? undefined : parent.top
+            anchors.bottom: edge.atBottom ? parent.bottom : undefined
+            targetScreen: edge.screen
+            atBottom: edge.atBottom
+            atRight: true
+            drawCorner: edge.drawCorners && (edge.paired || edge.rightOnly)
+            interactive: edge.interactive && (edge.paired || edge.rightOnly)
+        }
+    }
 
-            implicitSize: Appearance.rounding.screenRounding
-            implicitHeight: Math.max(implicitSize, sidebarCornerOpenInteractionLoader.implicitHeight)
-            implicitWidth: Math.max(implicitSize, sidebarCornerOpenInteractionLoader.implicitWidth)
+    component EdgeGroup: Scope {
+        id: edgeGroup
 
-            Loader {
-                id: sidebarCornerOpenInteractionLoader
-                active: cornerPanelWindow.cornerInteraction
-                anchors {
-                    top: (cornerWidget.isTopLeft || cornerWidget.isTopRight) ? parent.top : undefined
-                    bottom: (cornerWidget.isBottomLeft || cornerWidget.isBottomRight) ? parent.bottom : undefined
-                    left: (cornerWidget.isLeft) ? parent.left : undefined
-                    right: (cornerWidget.isTopRight || cornerWidget.isBottomRight) ? parent.right : undefined
-                }
+        required property var targetScreen
+        required property real scale
+        required property bool atBottom
+        required property bool drawCorners
+        required property bool interactive
 
-                sourceComponent: FocusedScrollMouseArea {
-                    id: mouseArea
+        readonly property bool enabled: drawCorners || interactive
+        readonly property int edgeHeight: Math.max(
+            drawCorners ? Appearance.rounding.screenRounding + (atBottom && Config.options.interactions.deadPixelWorkaround.enable ? 1 : 0) : 0,
+            interactive ? Config.options.sidebar.cornerOpen.cornerRegionHeight : 0)
+        // Keep shared strips under 1 MiB per RGBA buffer. Two small surfaces
+        // are cheaper when a tall hotspot spans a wide or high-DPI display.
+        readonly property bool paired: targetScreen.width * edgeHeight * scale * scale <= 262144
 
-                    property bool exactCornerTriggered: false
+        LazyLoader {
+            active: edgeGroup.enabled
+            component: CornerEdge {
+                screen: edgeGroup.targetScreen
+                atBottom: edgeGroup.atBottom
+                drawCorners: edgeGroup.drawCorners
+                interactive: edgeGroup.interactive
+                paired: edgeGroup.paired
+            }
+        }
 
-                    implicitWidth:
-                        Config.options.sidebar.cornerOpen.cornerRegionWidth
-
-                    implicitHeight:
-                        Config.options.sidebar.cornerOpen.cornerRegionHeight
-
-                    hoverEnabled: true
-
-                    // In click-to-open mode, the absolute corner can still
-                    // behave as a small hover fallback. Trigger it once per
-                    // entry instead of toggling repeatedly while the pointer
-                    // moves inside the 2 px edge.
-                    function updateExactCorner(): void {
-                        if (
-                            Config.options.sidebar.cornerOpen.clickless
-                            || !Config.options.sidebar.cornerOpen.clicklessCornerEnd
-                        ) {
-                            mouseArea.exactCornerTriggered = false
-                            return
-                        }
-
-                        const verticalOffset =
-                            Config.options.sidebar.cornerOpen
-                                .clicklessCornerVerticalOffset
-
-                        const correctX =
-                            (
-                                cornerWidget.isRight
-                                && mouseArea.mouseX >= mouseArea.width - 2
-                            )
-                            || (
-                                cornerWidget.isLeft
-                                && mouseArea.mouseX <= 2
-                            )
-
-                        const edgeDistance = cornerWidget.isTop
-                            ? mouseArea.mouseY : mouseArea.height - 1 - mouseArea.mouseY
-                        const correctY = edgeDistance <= verticalOffset
-
-                        const inExactCorner = correctX && correctY
-
-                        if (
-                            inExactCorner
-                            && !mouseArea.exactCornerTriggered
-                        ) {
-                            screenCorners.openCorner(
-                                cornerPanelWindow.corner
-                            )
-                            mouseArea.exactCornerTriggered = true
-                        } else if (!inExactCorner) {
-                            mouseArea.exactCornerTriggered = false
-                        }
-                    }
-
-                    onPositionChanged: updateExactCorner()
-                    onExited: mouseArea.exactCornerTriggered = false
-
-                    // Hover means OPEN. It must never close a sidebar simply
-                    // because the pointer entered the activation region.
-                    onEntered: {
-                        if (Config.options.sidebar.cornerOpen.clickless) {
-                            screenCorners.openCorner(
-                                cornerPanelWindow.corner
-                            )
-                        } else {
-                            mouseArea.updateExactCorner()
-                        }
-                    }
-
-                    // Click mode remains a real toggle. If the exact-corner
-                    // hover fallback already opened it, the following click
-                    // must not immediately close it again.
-                    onPressed: {
-                        if (
-                            Config.options.sidebar.cornerOpen.clickless
-                            || mouseArea.exactCornerTriggered
-                        ) {
-                            screenCorners.openCorner(
-                                cornerPanelWindow.corner
-                            )
-                            return
-                        }
-
-                        screenCorners.toggleCorner(
-                            cornerPanelWindow.corner
-                        )
-                    }
-
-                    onScrollDown: {
-                        if (!Config.options.sidebar.cornerOpen.valueScroll)
-                            return
-
-                        if (cornerWidget.isLeft) {
-                            const monitor =
-                                cornerPanelWindow.brightnessMonitor
-
-                            if (!monitor?.ready)
-                                return
-
-                            monitor.setBrightness(
-                                Math.max(
-                                    0,
-                                    (monitor.brightness ?? 0) - 0.05
-                                )
-                            )
-                            GlobalStates.osdBrightnessOpen = true
-                            return
-                        }
-
-                        const audio = Audio.sink?.audio
-                        if (!audio)
-                            return
-                        const currentVolume = audio.volume
-                        audio.volume = Math.max(0, currentVolume - (currentVolume < 0.1 ? 0.01 : 0.02))
-                        GlobalStates.osdVolumeOpen = true
-                    }
-
-                    onScrollUp: {
-                        if (!Config.options.sidebar.cornerOpen.valueScroll)
-                            return
-
-                        if (cornerWidget.isLeft) {
-                            const monitor =
-                                cornerPanelWindow.brightnessMonitor
-
-                            if (!monitor?.ready)
-                                return
-
-                            monitor.setBrightness(
-                                Math.min(
-                                    1,
-                                    (monitor.brightness ?? 0) + 0.05
-                                )
-                            )
-                            GlobalStates.osdBrightnessOpen = true
-                            return
-                        }
-
-                        const audio = Audio.sink?.audio
-                        if (!audio)
-                            return
-                        const currentVolume = audio.volume
-                        audio.volume = Math.min(1, currentVolume + (currentVolume < 0.1 ? 0.01 : 0.02))
-                        GlobalStates.osdVolumeOpen = true
-                    }
-
-                    onMovedAway: {
-                        mouseArea.exactCornerTriggered = false
-
-                        if (!Config.options.sidebar.cornerOpen.valueScroll)
-                            return
-
-                        if (cornerWidget.isLeft)
-                            GlobalStates.osdBrightnessOpen = false
-                        else
-                            GlobalStates.osdVolumeOpen = false
-                    }
-
-                    Loader {
-                        active: Config.options.sidebar.cornerOpen.visualize
-                        anchors.fill: parent
-                        sourceComponent: Rectangle {
-                            color: Appearance.colors.colPrimary
-                        }
-                    }
-                }
+        LazyLoader {
+            active: edgeGroup.enabled && !edgeGroup.paired
+            component: CornerEdge {
+                screen: edgeGroup.targetScreen
+                atBottom: edgeGroup.atBottom
+                drawCorners: edgeGroup.drawCorners
+                interactive: edgeGroup.interactive
+                paired: false
+                rightOnly: true
             }
         }
     }
@@ -273,31 +326,31 @@ Scope {
         Scope {
             id: monitorScope
             required property var modelData
-            property HyprlandMonitor monitor: Hyprland.monitorFor(modelData)
 
+            readonly property HyprlandMonitor monitor: Hyprland.monitorFor(modelData)
             readonly property bool fullscreen: !!monitor && Hyprland.workspaces.values.some(workspace =>
                 workspace.active && workspace.monitor?.name === monitor.name
                 && workspace.toplevels.values.some(window => window.wayland?.fullscreen))
+            readonly property bool drawCorners: Appearance.rounding.screenRounding > 0
+                && (Config.options.appearance.fakeScreenRounding === 1
+                    || (Config.options.appearance.fakeScreenRounding === 2 && !fullscreen))
+            readonly property bool interactionEnabled: Config.options.sidebar.cornerOpen.enable
+                && !fullscreen && !GlobalStates.screenLocked
 
-            CornerPanelWindow {
-                screen: modelData
-                corner: RoundCorner.CornerEnum.TopLeft
-                fullscreen: monitorScope.fullscreen
+            EdgeGroup {
+                targetScreen: monitorScope.modelData
+                scale: monitorScope.monitor?.scale ?? 1
+                atBottom: false
+                drawCorners: monitorScope.drawCorners
+                interactive: monitorScope.interactionEnabled && !Config.options.sidebar.cornerOpen.bottom
             }
-            CornerPanelWindow {
-                screen: modelData
-                corner: RoundCorner.CornerEnum.TopRight
-                fullscreen: monitorScope.fullscreen
-            }
-            CornerPanelWindow {
-                screen: modelData
-                corner: RoundCorner.CornerEnum.BottomLeft
-                fullscreen: monitorScope.fullscreen
-            }
-            CornerPanelWindow {
-                screen: modelData
-                corner: RoundCorner.CornerEnum.BottomRight
-                fullscreen: monitorScope.fullscreen
+
+            EdgeGroup {
+                targetScreen: monitorScope.modelData
+                scale: monitorScope.monitor?.scale ?? 1
+                atBottom: true
+                drawCorners: monitorScope.drawCorners
+                interactive: monitorScope.interactionEnabled && Config.options.sidebar.cornerOpen.bottom
             }
         }
     }

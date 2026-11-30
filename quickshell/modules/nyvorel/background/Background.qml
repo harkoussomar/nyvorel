@@ -177,15 +177,16 @@ Variants {
                 x: -(bgRoot.movableXSpace) - (effectiveValueX - 0.5) * 2 * bgRoot.movableXSpace
                 y: -(bgRoot.movableYSpace) - (effectiveValueY - 0.5) * 2 * bgRoot.movableYSpace
                 wallpaperPath: bgRoot.wallpaperSafetyTriggered ? "" : bgRoot.wallpaperPath
+                prepareForDisplay: !bgRoot.previewWallpaper
+                displayPixels: Qt.size(
+                    Math.ceil(bgRoot.screen.width * bgRoot.effectiveWallpaperScale * (bgRoot.monitor?.scale ?? 1)),
+                    Math.ceil(bgRoot.screen.height * bgRoot.effectiveWallpaperScale * (bgRoot.monitor?.scale ?? 1)))
                 fallbackResolution: Math.max(1024, Math.min(4096, 1024 * Math.ceil(
                     Math.max(bgRoot.screen.width, bgRoot.screen.height) * (bgRoot.monitor?.scale ?? 1) / 1024)))
                 fillMode: Image.PreserveAspectCrop
                 Behavior on x { MotionAnim { type: MotionAnim.SlowSpatial } }
                 Behavior on y { MotionAnim { type: MotionAnim.SlowSpatial } }
-                sourceSize {
-                    width: bgRoot.screen.width * bgRoot.effectiveWallpaperScale * (bgRoot.monitor?.scale ?? 1)
-                    height: bgRoot.screen.height * bgRoot.effectiveWallpaperScale * (bgRoot.monitor?.scale ?? 1)
-                }
+                sourceSize: displayPixels
                 width: bgRoot.wallpaperWidth / bgRoot.wallpaperToScreenRatio * bgRoot.effectiveWallpaperScale
                 height: bgRoot.wallpaperHeight / bgRoot.wallpaperToScreenRatio * bgRoot.effectiveWallpaperScale
             }

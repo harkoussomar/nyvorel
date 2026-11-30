@@ -12,6 +12,7 @@ Item {
     property alias bottomVisualMargin: shape.anchors.bottomMargin
 
     property int implicitSize: 25
+    property bool renderToLayer: true
     property color color: "#000000"
     property color outlineColor: "transparent"
     property real outlineWidth: 0
@@ -36,7 +37,7 @@ Item {
             left: root.isLeft ? parent.left : undefined
             right: root.isRight ? parent.right : undefined
         }
-        layer.enabled: true
+        layer.enabled: root.renderToLayer
         layer.smooth: true
         preferredRendererType: Shape.CurveRenderer
 

@@ -526,7 +526,7 @@ StyledPopup {
     // Main popup
     // ============================================================
 
-    Controls.ScrollView {
+    contentComponent: Controls.ScrollView {
         id: scrollView
 
         // StyledPopup adds an equal margin around content. Keep the

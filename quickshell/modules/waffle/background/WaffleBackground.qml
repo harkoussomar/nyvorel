@@ -25,6 +25,8 @@ Variants {
     PanelWindow {
         id: panelRoot
         required property var modelData
+        readonly property string previewWallpaper: !GlobalStates.screenLocked
+            && GlobalStates.wallpaperPickerScreenName === screen?.name ? GlobalStates.wallpaperPreviewPath : ""
 
         screen: modelData
         exclusionMode: ExclusionMode.Ignore
@@ -40,14 +42,13 @@ Variants {
 
         WallpaperImage {
             anchors.fill: parent
-            sourceSize: Qt.size(Math.ceil(width * Screen.devicePixelRatio),
-                                Math.ceil(height * Screen.devicePixelRatio))
+            displayPixels: Qt.size(Math.ceil(width * Screen.devicePixelRatio),
+                                   Math.ceil(height * Screen.devicePixelRatio))
+            sourceSize: displayPixels
             fallbackResolution: Math.max(1024, Math.min(4096, 1024 * Math.ceil(
                 Math.max(width, height) * Screen.devicePixelRatio / 1024)))
-            wallpaperPath: !GlobalStates.screenLocked && GlobalStates.wallpaperPickerScreenName === panelRoot.screen?.name
-                && GlobalStates.wallpaperPreviewPath
-                ? GlobalStates.wallpaperPreviewPath
-                : Config.options.background.wallpaperPath
+            wallpaperPath: panelRoot.previewWallpaper || Config.options.background.wallpaperPath
+            prepareForDisplay: !panelRoot.previewWallpaper && !/\.(mp4|webm|mkv|avi|mov)$/i.test(wallpaperPath)
             fillMode: Image.PreserveAspectCrop
         }
     }
